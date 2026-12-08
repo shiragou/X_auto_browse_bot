@@ -1,0 +1,17 @@
+{
+  "credentials_redacted": true,
+  "previous_live_observation": {
+    "status": "LOGIN_THROTTLED",
+    "flow": "jetfuel_staged",
+    "submit_count": 1,
+    "live_login_confirmed": false
+  },
+  "current_retest": {
+    "status": "BATCH_COOLDOWN",
+    "browser_launched": false,
+    "retry_at": "2026-12-08T12:54:39.899905+00:00"
+  },
+  "local_tests": "33 passed",
+  "live_login_confirmed": false,
+  "reason": "server-side batch cooldown was still active; no credential resubmission performed"
+}

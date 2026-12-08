@@ -1,0 +1,31 @@
+Verification record - 2026-12-08
+workspace=F:\X_auto_browse_bot\local_acceptance
+source_sha256_before_round=<not-captured; reconstructed baseline retained>
+accounts_sha256_unchanged=A32C6C15C30900CAAB0B577103C1BA43B297BFF8951D04C0A30921C1C2F717D8
+accounts_modified=False
+
+RESULTS
+python -B -m unittest -v test_acceptance test_delivery_format test_live_browser_integration test_live_flow: exit=0, tests=33, OK
+python -B -m py_compile live_browser.py browser_runtime.py browser_executor.py auth_fixture.py page_tasks.py persistence.py main.py test_live_browser_integration.py test_live_flow.py: exit=0
+python -B -m unittest -v test_live_flow.LiveAccountTests.test_throttle_observation_is_phase_aware_and_redacted test_live_flow.LiveAccountTests.test_two_factor_provider_is_2fa_fun: exit=0, tests=2, OK
+python -B main.py audit --structure-only ..\accounts.txt: exit=0, accepted=4, rejected=0
+python -B main.py live ..\accounts.txt --all --inter-account-delay 0: exit=10, batch_cooldown=4, browser_launched=False
+DrissionPage credentialless browser probe: exit=0, navigator.webdriver=False, login route reached, no credentials submitted
+js-reverse read-only inspection: completed, no credential submission
+rollback.ps1 on isolated rollback-check: exit=0, byte-identical reconstructed baseline=True
+
+ARTIFACTS (read back)
+path=F:\X_auto_browse_bot\local_acceptance\live_browser.py | bytes=29256 | sha256=5D06760885064E281EDF8791A2FE515F793B8F10F50EEA3CDF6AD2BBF8942B8B | first_line="""Live X page login, persistent session validation, and finite browser-only browsing."""
+path=F:\X_auto_browse_bot\local_acceptance\test_live_flow.py | bytes=13580 | sha256=CA016E1FED55B2B502C72EC504CCD2C121A191CE2D3EFAA0DBA80B356A932397 | first_line="""Live-flow helpers and cooldown behavior use only synthetic credentials."""
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\analysis.txt | bytes=2213 | sha256=D46A282C89E11EA11750B8D9E018A781765F5C2CB2F6E36AF56111FDC525902C | first_line=登录稳定性跟进（脱敏）
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\sanitized-live-result.json | bytes=511 | sha256=C0C1F0C803FA6711C5C53CE3617B8AEE8F2954094A1BF0C7D29657E8BFDF5F3C | first_line={
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\changes.diff | bytes=5738 | sha256=98B46288A8B157E17946673083C9C48B4CEACD02E6B501B18AB3059425D837E7 | first_line=--- live_browser.py.before-round(reconstructed)
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\rollback.ps1 | bytes=402 | sha256=ED159F5EF496F96ED2D9C77926AEF2E0767076BF0F117F9047FE6AFDC9EDAFF0 | first_line=param([Parameter(Mandatory=$true)][string]$Target)
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\live_browser.py.reconstructed-before | bytes=27765 | sha256=A16DDD0C1F86994BD63C9BB34C2C66FE5E13ED40C7C1E26C56C9E23B39C98CA7 | first_line="""Live X page login, persistent session validation, and finite browser-only browsing."""
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-stability-followup\test_live_flow.py.reconstructed-before | bytes=12947 | sha256=D913AA4DC2AA268DB7CCEA67805E6377DBD4C7312BFCBC690DD1D9F434294A2F | first_line="""Live-flow helpers and cooldown behavior use only synthetic credentials."""
+
+JUDGEMENT
+The client-side Jetfuel staged-flow and event-input fixes are verified locally. The live X login remains unconfirmed because the persisted server-side batch cooldown was active; no further credential submission was made.
+No raw account, password, OTP, Cookie value, auth token, refresh token, client_id, query parameter, or request body is present in this record.
+production/evidence secret scan excluding synthetic test fixtures: exit=0, matches=0
+accounts SHA-256 read-back: A32C6C15C30900CAAB0B577103C1BA43B297BFF8951D04C0A30921C1C2F717D8

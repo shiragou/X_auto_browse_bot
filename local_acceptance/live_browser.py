@@ -1,0 +1,662 @@
+"""Live X page login, persistent session validation, and finite browser-only browsing."""
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from DrissionPage.errors import BaseError as BrowserError
+
+from accounts_config import AccountFileError, DeliveryAccount, load_delivery_accounts
+from browser_runtime import close_browser, launch_browser
+from persistence import (clear_gate, gate_state, save_gate, save_session,
+                         session_state, state_db, transition)
+from scheduler import account_day, phase, weekly_due
+
+X_ROOT = 'https://x.com/'
+LOGIN_ROOT = 'https://x.com/i/flow/login'
+TWO_FACTOR_ROOT = 'https://2fa.fun/'
+LOGIN_LIMIT_MARKERS = ('临时限制你的登录', 'temporarily limited your login')
+PASSWORD_ERROR_MARKERS = ('密码错误', '密码不正确', 'incorrect password', 'wrong password')
+SAFETY_CHALLENGE_MARKERS = (
+    'verify you are human', 'checking your browser', '验证你是人类',
+    '验证您是人类', '请完成安全验证', 'unusual activity',
+    'suspicious activity',
+)
+SAFETY_CHALLENGE_SELECTORS = (
+    'iframe[src*="arkoselabs"]', 'iframe[src*="arkose"]',
+    'iframe[src*="challenges.cloudflare.com"]',
+    'input[name="cf-turnstile-response"]', '[data-testid*="captcha"]',
+)
+COOLDOWN_STATES = (
+    'LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE', 'LOGIN_STAGE_TIMEOUT',
+)
+BATCH_GATE_KEY = 'login_batch'
+BATCH_COOLDOWN_STATES = ('LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE')
+BATCH_STOP_STATES = BATCH_COOLDOWN_STATES + ('LOGIN_COOLDOWN',)
+LOGIN_COOLDOWN = timedelta(hours=6)
+LOGIN_INPUT_INTERVAL = .035
+
+
+class LiveFlowError(RuntimeError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def page_path(url: str) -> str:
+    parsed = urlsplit(url)
+    return parsed.path or '/'
+
+
+def extract_2fa_code(text: str) -> str:
+    match = re.search(r'(?<!\d)(\d{6})(?!\d)', text)
+    if not match:
+        raise LiveFlowError('TWO_FACTOR_CODE_MISSING')
+    return match.group(1)
+
+
+def challenge_value(prompt: str, account: DeliveryAccount) -> str:
+    lowered = prompt.casefold()
+    if any(marker in lowered for marker in ('email', 'e-mail', '电子邮件', '邮件', '邮箱')):
+        return account.email
+    return account.login.lstrip('@')
+
+
+def windows_proxy() -> str | None:
+    if sys.platform != 'win32':
+        return None
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r'Software\Microsoft\Windows\CurrentVersion\Internet Settings') as key:
+        enabled = winreg.QueryValueEx(key, 'ProxyEnable')[0]
+        if not enabled:
+            return None
+        configured = winreg.QueryValueEx(key, 'ProxyServer')[0]
+    if '=' in configured:
+        values = dict(part.split('=', 1) for part in configured.split(';') if '=' in part)
+        configured = values.get('https') or values.get('http') or next(iter(values.values()))
+    if configured.startswith(('http://', 'https://', 'socks5://')):
+        return configured
+    return 'socks5://' + configured
+
+
+def configured_proxy(override: str | None) -> str | None:
+    return override or windows_proxy() or os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY')
+
+
+def visible_page_text(page) -> str:
+    try:
+        text = page.run_js("return document.body ? document.body.innerText : ''")
+        return (text or '').casefold()
+    except BrowserError:
+        try:
+            body = page.ele('css:body', timeout=.5)
+            return body.text.casefold() if body else ''
+        except BrowserError:
+            return ''
+
+
+def visible_elements(page, selector: str):
+    selector = selector.replace(':visible', '')
+    return [element for element in page.eles(f'css:{selector}', timeout=.1)
+            if element.states.is_displayed and element.states.has_rect]
+
+
+def has_login_limit(page, text: str | None = None) -> bool:
+    text = visible_page_text(page) if text is None else text
+    return any(marker.casefold() in text for marker in LOGIN_LIMIT_MARKERS)
+
+
+def safety_signal(page) -> str | None:
+    """Return a visible safety signal; never suppress or alter the signal."""
+    text = visible_page_text(page)
+    if any(marker.casefold() in text for marker in SAFETY_CHALLENGE_MARKERS):
+        return 'LOGIN_SAFETY_CHALLENGE'
+    for selector in SAFETY_CHALLENGE_SELECTORS:
+        if visible_elements(page, selector):
+            return 'LOGIN_SAFETY_CHALLENGE'
+    if '/i/ocf_arkose_challenge' in page.url:
+        return 'LOGIN_SAFETY_CHALLENGE'
+    return None
+
+
+def is_authenticated(page) -> bool:
+    return bool(visible_elements(page, 'a[data-testid="AppTabBar_Home_Link"]'))
+
+
+def cookie_snapshot(page) -> dict:
+    names = sorted({cookie['name'] for cookie in page.cookies(all_domains=True)})
+    return {'cookie_names': names, 'has_guest_token': 'gt' in names,
+            'has_authenticated_cookie': 'auth_token' in names,
+            'path': page_path(page.url)}
+
+
+def attach_login_network_diagnostics(page, diagnostics: dict) -> None:
+    diagnostics.setdefault('network', [])
+    # DrissionPage's target filter is response-oriented.  The Jetfuel
+    # redirect may still be pending when the form becomes usable, so listen
+    # to the tab and filter the small, redacted record while draining.
+    page.listen.start()
+
+
+def drain_login_network_diagnostics(page, diagnostics: dict) -> None:
+    events = diagnostics.setdefault('network', [])
+    try:
+        packets = page.listen.steps(timeout=2, gap=1)
+        for item in packets:
+            for packet in item if isinstance(item, (list, tuple)) else (item,):
+                parsed = urlsplit(packet.url)
+                if parsed.hostname not in ('x.com', 'jf.x.com', 'api.x.com'):
+                    continue
+                if len(events) >= 40:
+                    return
+                response = getattr(packet, 'response', None)
+                events.append({'method': packet.method,
+                               'status': getattr(response, 'status', None),
+                               'host': parsed.hostname, 'path': parsed.path})
+    except BrowserError:
+        return
+
+
+def wait_for_guest_context(page, timeout: int = 15_000) -> dict:
+    deadline = time.monotonic() + timeout / 1000
+    snapshot = cookie_snapshot(page)
+    while time.monotonic() < deadline and not snapshot['has_guest_token']:
+        time.sleep(.25)
+        snapshot = cookie_snapshot(page)
+    return snapshot
+
+
+def type_field(page, field, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise LiveFlowError('LOGIN_FORM_INVALID')
+    if (not field.states.is_displayed or not field.states.has_rect
+            or not field.states.is_enabled):
+        raise LiveFlowError('LOGIN_FORM_INVALID')
+    page.actions.move_to(field, duration=.1).click()
+    # Element.input() uses Input.insertText for a whole string.  The live
+    # Jetfuel form is event-driven, so emit ordinary key events instead.
+    field.clear()
+    page.actions.type(value, interval=LOGIN_INPUT_INTERVAL)
+
+
+def throttle_observation(page, diagnostics: dict) -> dict:
+    text = visible_page_text(page)
+    marker = next((item for item in LOGIN_LIMIT_MARKERS
+                   if item.casefold() in text), None)
+    snapshot = cookie_snapshot(page)
+    return {
+        'phase': 'after_submit' if diagnostics.get('submit_count', 0) else 'before_submit',
+        'submit_count': diagnostics.get('submit_count', 0),
+        'path': snapshot['path'],
+        'cookie_names': snapshot['cookie_names'],
+        'has_guest_token': snapshot['has_guest_token'],
+        'has_authenticated_cookie': snapshot['has_authenticated_cookie'],
+        'marker': marker,
+    }
+
+
+def click_continue(page) -> None:
+    for label in ('继续', 'Continue', '下一步', 'Next'):
+        xpath = ('xpath://*[self::button or self::div or self::p]'
+                 f'[normalize-space(.)="{label}"]')
+        for candidate in page.eles(xpath, timeout=.1):
+            if candidate.states.is_displayed and candidate.states.has_rect:
+                page.actions.move_to(candidate, duration=.1).click()
+                return
+    raise LiveFlowError('LOGIN_FORM_INVALID')
+
+
+def type_and_submit(page, field, value: str) -> None:
+    type_field(page, field, value)
+    form = field.ele('xpath:ancestor::form[1]', timeout=.1)
+    if not form:
+        raise LiveFlowError('LOGIN_FORM_INVALID')
+    buttons = [button for button in form.eles('css:button[type="submit"]', timeout=.1)
+               if button.states.is_displayed and button.states.has_rect
+               and button.states.is_enabled]
+    if len(buttons) == 1:
+        page.actions.move_to(buttons[0], duration=.1).click()
+        return
+    click_continue(page)
+
+
+def wait_for_any(page, selectors: tuple[str, ...], timeout: int = 20_000):
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        signal = safety_signal(page)
+        if signal:
+            raise LiveFlowError(signal)
+        for selector in selectors:
+            elements = visible_elements(page, selector)
+            if elements:
+                return selector, elements[0]
+        text = visible_page_text(page)
+        if has_login_limit(page, text):
+            raise LiveFlowError('LOGIN_THROTTLED')
+        time.sleep(.25)
+    raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+
+
+def acquire_2fa_code(browser, seed: str) -> str:
+    page = browser.new_tab(background=False)
+    try:
+        if not page.get(TWO_FACTOR_ROOT, timeout=45):
+            raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
+        field = wait_for_any(page, ('#SECRET2FA',), timeout=15_000)[1]
+        type_field(page, field, seed)
+        button = wait_for_any(page, ('#form_secret button[type="submit"]',),
+                              timeout=15_000)[1]
+        page.actions.move_to(button, duration=.1).click()
+        output = wait_for_any(page, ('input[placeholder="验证码"]',),
+                              timeout=15_000)[1]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                return extract_2fa_code(output.property('value') or '')
+            except LiveFlowError:
+                time.sleep(.25)
+        raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
+    finally:
+        page.close()
+
+
+def field_prompt(page, field) -> str:
+    form = field.ele('xpath:ancestor::form[1]', timeout=.1)
+    return form.text if form else visible_page_text(page)
+
+
+def is_factor_prompt(prompt: str) -> bool:
+    lowered = prompt.casefold()
+    return any(marker in lowered for marker in (
+        'verification code', 'authentication code', 'authenticator',
+        'two-factor', '2fa', '验证码', '身份验证代码',
+    ))
+
+
+def finish_two_factor(page, browser, account: DeliveryAccount, record,
+                      factor) -> str:
+    record('TWO_FACTOR_REQUEST')
+    code = acquire_2fa_code(browser, account.factor)
+    record('TWO_FACTOR_CODE_ACQUIRED')
+    type_and_submit(page, factor, code)
+    try:
+        wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
+                     timeout=25_000)
+    except LiveFlowError as error:
+        if error.code == 'LOGIN_STAGE_TIMEOUT':
+            raise LiveFlowError('TWO_FACTOR_REJECTED') from error
+        raise
+    record('LOGIN_CONFIRMED')
+    return 'READY'
+
+
+def login(page, browser, account: DeliveryAccount, record,
+          diagnostics: dict | None = None) -> str:
+    diagnostics = diagnostics if diagnostics is not None else {}
+    diagnostics['submit_count'] = 0
+    attach_login_network_diagnostics(page, diagnostics)
+    if not page.get(LOGIN_ROOT, timeout=45):
+        raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+    time.sleep(1.5)
+    diagnostics['entry'] = cookie_snapshot(page)
+    if is_authenticated(page):
+        diagnostics['flow'] = 'restored'
+        record('LOGIN_SESSION_RESTORED')
+        return 'READY'
+    text = visible_page_text(page)
+    if has_login_limit(page, text):
+        raise LiveFlowError('LOGIN_THROTTLED')
+    signal = safety_signal(page)
+    if signal:
+        raise LiveFlowError(signal)
+
+    wait_for_any(page, (
+        'input[name="username_or_email"]:visible',
+        'input[name="username"]:visible',
+        'input[name="password"]:not([inert]):visible',
+        'a[data-testid="AppTabBar_Home_Link"]',
+    ))
+    jetfuel_user = visible_elements(page, 'input[name="username_or_email"]')
+    jetfuel_password = visible_elements(page, 'input[name="password"]')
+    if jetfuel_user and jetfuel_password:
+        diagnostics['flow'] = 'jetfuel'
+        diagnostics['guest_context'] = wait_for_guest_context(page)
+        if not diagnostics['guest_context']['has_guest_token']:
+            raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+        record('LOGIN_IDENTIFIER')
+        type_field(page, jetfuel_user[0], account.login)
+        active_password = visible_elements(
+            page, 'input[name="password"]:not([inert])')
+        if active_password:
+            record('LOGIN_PASSWORD')
+            type_field(page, active_password[0], account.password)
+            diagnostics['pre_submit'] = cookie_snapshot(page)
+            click_continue(page)
+            diagnostics['submit_count'] += 1
+        else:
+            diagnostics['flow'] = 'jetfuel_staged'
+            click_continue(page)
+            diagnostics['submit_count'] += 1
+            selector, current = wait_for_any(page, (
+                'input[name="password"]:not([inert]):visible',
+                'input[name="challenge_response"]:visible',
+                'a[data-testid="AppTabBar_Home_Link"]',
+            ), timeout=30_000)
+            if is_authenticated(page):
+                diagnostics['post_login'] = cookie_snapshot(page)
+                record('LOGIN_CONFIRMED')
+                return 'READY'
+            if selector.startswith('input[name="challenge_response"]'):
+                prompt = field_prompt(page, current)
+                if is_factor_prompt(prompt):
+                    result = finish_two_factor(page, browser, account, record, current)
+                    diagnostics['submit_count'] += 1
+                    diagnostics['post_login'] = cookie_snapshot(page)
+                    return result
+                record('LOGIN_KNOWLEDGE_CHECK')
+                type_and_submit(page, current, challenge_value(prompt, account))
+                diagnostics['submit_count'] += 1
+                selector, current = wait_for_any(page, (
+                    'input[name="password"]:not([inert]):visible',
+                    'input[name="challenge_response"]:visible',
+                ))
+                if selector.startswith('input[name="challenge_response"]'):
+                    raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
+            record('LOGIN_PASSWORD')
+            type_and_submit(page, current, account.password)
+            diagnostics['submit_count'] += 1
+        selector, current = wait_for_any(page, (
+            'input[autocomplete="one-time-code"]:visible',
+            'input[name*="code"]:visible',
+            'input[name="challenge_response"]:visible',
+            'a[data-testid="AppTabBar_Home_Link"]',
+        ), timeout=30_000)
+    else:
+        diagnostics['flow'] = 'legacy'
+        landing = visible_elements(page, 'input[name="username"]')
+        identity = landing[0] if landing else jetfuel_user[0]
+        record('LOGIN_IDENTIFIER')
+        type_and_submit(page, identity, account.login)
+        diagnostics['submit_count'] += 1
+        selector, current = wait_for_any(page, (
+            'input[name="username_or_email"]:visible',
+            'input[name="challenge_response"]:visible',
+            'input[name="password"]:not([inert]):visible',
+            'a[data-testid="AppTabBar_Home_Link"]',
+        ))
+        if is_authenticated(page):
+            diagnostics['post_login'] = cookie_snapshot(page)
+            record('LOGIN_CONFIRMED')
+            return 'READY'
+        if selector.startswith('input[name="username_or_email"]'):
+            type_and_submit(page, current, account.login)
+            diagnostics['submit_count'] += 1
+            selector, current = wait_for_any(page, (
+                'input[name="challenge_response"]:visible',
+                'input[name="password"]:not([inert]):visible',
+                'a[data-testid="AppTabBar_Home_Link"]',
+            ))
+            if is_authenticated(page):
+                diagnostics['post_login'] = cookie_snapshot(page)
+                record('LOGIN_CONFIRMED')
+                return 'READY'
+        if selector.startswith('input[name="challenge_response"]'):
+            record('LOGIN_KNOWLEDGE_CHECK')
+            type_and_submit(page, current,
+                            challenge_value(field_prompt(page, current), account))
+            diagnostics['submit_count'] += 1
+            _, current = wait_for_any(page, (
+                'input[name="password"]:not([inert]):visible',
+                'input[name="challenge_response"]:visible',
+            ))
+            if current.attr('name') == 'challenge_response':
+                raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
+        record('LOGIN_PASSWORD')
+        type_and_submit(page, current, account.password)
+        diagnostics['submit_count'] += 1
+        selector, current = wait_for_any(page, (
+            'input[autocomplete="one-time-code"]:visible',
+            'input[name*="code"]:visible',
+            'input[name="challenge_response"]:visible',
+            'a[data-testid="AppTabBar_Home_Link"]',
+        ), timeout=30_000)
+
+    body = visible_page_text(page)
+    if any(marker in body for marker in PASSWORD_ERROR_MARKERS):
+        raise LiveFlowError('LOGIN_PASSWORD_REJECTED')
+    if is_authenticated(page):
+        diagnostics['post_login'] = cookie_snapshot(page)
+        record('LOGIN_CONFIRMED')
+        return 'READY'
+    if current.attr('name') == 'challenge_response':
+        prompt = field_prompt(page, current)
+        if not is_factor_prompt(prompt):
+            record('LOGIN_KNOWLEDGE_CHECK')
+            type_and_submit(page, current, challenge_value(prompt, account))
+            diagnostics['submit_count'] += 1
+            selector, current = wait_for_any(page, (
+                'input[autocomplete="one-time-code"]:visible',
+                'input[name*="code"]:visible',
+                'a[data-testid="AppTabBar_Home_Link"]',
+            ), timeout=30_000)
+            if is_authenticated(page):
+                diagnostics['post_login'] = cookie_snapshot(page)
+                record('LOGIN_CONFIRMED')
+                return 'READY'
+    result = finish_two_factor(page, browser, account, record, current)
+    diagnostics['submit_count'] += 1
+    diagnostics['post_login'] = cookie_snapshot(page)
+    return result
+
+
+def browse(page, record, cycles: int) -> None:
+    home = wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
+                        timeout=20_000)[1]
+    page.actions.move_to(home, duration=.1).click()
+    time.sleep(2)
+    record('BROWSE_STARTED')
+    for _ in range(cycles):
+        page.actions.scroll(delta_y=550)
+        time.sleep(.7)
+    explore = visible_elements(page, 'a[data-testid="AppTabBar_Explore_Link"]')
+    if explore:
+        page.actions.move_to(explore[0], duration=.1).click()
+        time.sleep(2)
+        record('BROWSE_EXPLORE')
+        for _ in range(cycles):
+            page.actions.scroll(delta_y=500)
+            time.sleep(.7)
+    record('AUTOMATIC_BROWSING')
+
+
+def plan_payload(day: int, plan) -> dict:
+    return {'day': day, 'window': plan.window, 'minutes': list(plan.minutes),
+            'sections': plan.sections, 'searches': plan.searches,
+            'follow': plan.follow}
+
+
+def parse_timestamp(value: str | None):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def cooldown_deadline(record: dict) -> datetime | None:
+    retry_at = parse_timestamp(record.get('retry_at'))
+    updated_at = parse_timestamp(record.get('updated_at'))
+    values = [retry_at, updated_at + LOGIN_COOLDOWN if updated_at else None]
+    deadlines = [stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+                 for stamp in values if stamp]
+    return max(deadlines) if deadlines else None
+
+
+def scheduled_plan(previous: dict | None, today: date | None = None):
+    today = today or datetime.now(timezone.utc).date()
+    first_success = previous.get('first_success') if previous else None
+    last_browse = previous.get('last_browse') if previous else None
+    first_stamp = parse_timestamp(first_success)
+    last_stamp = parse_timestamp(last_browse)
+    first_date = first_stamp.date() if first_stamp else today
+    last_date = last_stamp.date() if last_stamp else None
+    day = account_day(first_date, today)
+    return day, phase(day), weekly_due(last_date, today)
+
+
+def run_live(account_file: Path, work: Path, account_index: int = 0,
+             channel: str = 'chrome', proxy: str | None = None,
+             browse_cycles: int = 2, headless: bool = False) -> dict:
+    accounts = load_delivery_accounts(account_file)
+    if account_index < 0 or account_index >= len(accounts):
+        raise AccountFileError([{'line': 0, 'code': 'ACCOUNT_INDEX_OUT_OF_RANGE'}])
+    account = accounts[account_index]
+    profile = work / 'profiles' / account.account_id
+    profile.mkdir(parents=True, exist_ok=True)
+    database = work / 'live-state.sqlite'
+    trace = []
+    diagnostics = {}
+    with state_db(database) as db:
+        gate = gate_state(db, BATCH_GATE_KEY)
+        gate_retry = cooldown_deadline(gate) if gate else None
+        if gate and gate_retry and gate_retry > datetime.now(timezone.utc):
+            return {'status': 'BATCH_COOLDOWN', 'account_id': account.account_id,
+                    'trace': ['BATCH_COOLDOWN'],
+                    'retry_at': gate_retry.isoformat()}
+        if gate:
+            clear_gate(db, BATCH_GATE_KEY)
+        previous = session_state(db, account.account_id)
+        if previous and previous['state'] in COOLDOWN_STATES and previous['retry_at']:
+            retry_at = cooldown_deadline(previous)
+            if retry_at and retry_at > datetime.now(timezone.utc):
+                return {'status': 'LOGIN_COOLDOWN', 'account_id': account.account_id,
+                        'trace': ['LOGIN_COOLDOWN'], 'retry_at': retry_at.isoformat()}
+
+        day, plan, due = scheduled_plan(previous)
+        if (previous and previous['state'] == 'AUTOMATIC_BROWSING'
+                and previous['last_browse'] and not due):
+            return {'status': 'BROWSE_NOT_DUE', 'account_id': account.account_id,
+                    'trace': ['BROWSE_NOT_DUE'], 'plan': plan_payload(day, plan)}
+
+        def record(state: str):
+            transition(db, account.account_id, state)
+            save_session(db, account.account_id, state, str(profile),
+                         login_success=state == 'LOGIN_CONFIRMED',
+                         browse_success=state == 'AUTOMATIC_BROWSING')
+            trace.append(state)
+
+        record('INITIALIZE')
+        selected_proxy = configured_proxy(proxy)
+        browser = None
+        page = None
+        try:
+            browser = launch_browser(profile, channel, selected_proxy, headless)
+            page = browser.latest_tab
+            record('BROWSER_START')
+            login(page, browser, account, record, diagnostics)
+            browse(page, record, max(1, browse_cycles))
+            drain_login_network_diagnostics(page, diagnostics)
+            save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
+                         browse_success=True)
+            return {'status': 'AUTOMATIC_BROWSING',
+                    'account_id': account.account_id, 'trace': trace,
+                    'path': page_path(page.url),
+                    'diagnostics': diagnostics,
+                    'plan': plan_payload(day, plan)}
+        except LiveFlowError as error:
+            if page:
+                drain_login_network_diagnostics(page, diagnostics)
+                if error.code == 'LOGIN_THROTTLED':
+                    diagnostics['limit_observation'] = throttle_observation(
+                        page, diagnostics)
+            retry_at = None
+            if error.code in COOLDOWN_STATES:
+                retry_at = datetime.now(timezone.utc) + LOGIN_COOLDOWN
+            if error.code in BATCH_COOLDOWN_STATES:
+                save_gate(db, BATCH_GATE_KEY, error.code, retry_at)
+            save_session(db, account.account_id, error.code, str(profile),
+                         error_code=error.code, retry_at=retry_at)
+            trace.append(error.code)
+            return {'status': error.code, 'account_id': account.account_id,
+                    'trace': trace, 'diagnostics': diagnostics,
+                    **({'retry_at': retry_at.isoformat()} if retry_at else {})}
+        except (BrowserError, OSError, RuntimeError) as error:
+            code = ('BROWSE_ERROR' if 'BROWSER_START' in trace
+                    and isinstance(error, RuntimeError) else 'BROWSER_ERROR')
+            save_session(db, account.account_id, code, str(profile), error_code=code)
+            trace.append(code)
+            return {'status': code, 'account_id': account.account_id,
+                    'trace': trace, 'error_type': type(error).__name__}
+        finally:
+            if browser:
+                close_browser(browser)
+
+
+def run_live_all(account_file: Path, work: Path, channel: str = 'chrome',
+                 proxy: str | None = None, browse_cycles: int = 2,
+                 inter_account_delay: int = 30) -> dict:
+    accounts = load_delivery_accounts(account_file)
+    work.mkdir(parents=True, exist_ok=True)
+    results = []
+    database = work / 'live-state.sqlite'
+    with state_db(database) as db:
+        gate = gate_state(db, BATCH_GATE_KEY)
+        retry_at = cooldown_deadline(gate) if gate else None
+        if gate and retry_at and retry_at > datetime.now(timezone.utc):
+            results = [
+                {'status': 'BATCH_COOLDOWN', 'account_id': account.account_id,
+                 'trace': ['BATCH_COOLDOWN'], 'retry_at': retry_at.isoformat()}
+                for account in accounts
+            ]
+            return multi_account_result(results)
+        if gate:
+            clear_gate(db, BATCH_GATE_KEY)
+
+    for account_index, account in enumerate(accounts):
+        try:
+            result = run_live(account_file, work, account_index, channel, proxy,
+                              browse_cycles)
+        except sqlite3.Error as error:
+            result = {'status': 'LOCAL_STATE_ERROR',
+                      'account_id': account.account_id,
+                      'trace': ['LOCAL_STATE_ERROR'],
+                      'error_type': type(error).__name__}
+        results.append(result)
+        if result['status'] in BATCH_STOP_STATES:
+            retry_at = parse_timestamp(result.get('retry_at'))
+            if not retry_at:
+                retry_at = datetime.now(timezone.utc) + LOGIN_COOLDOWN
+            with state_db(database) as db:
+                save_gate(db, BATCH_GATE_KEY, result['status'], retry_at)
+            for deferred in accounts[account_index + 1:]:
+                results.append({
+                    'status': 'BATCH_DEFERRED',
+                    'account_id': deferred.account_id,
+                    'trace': ['BATCH_DEFERRED'],
+                    'retry_at': retry_at.isoformat(),
+                })
+            break
+        if inter_account_delay > 0 and account_index + 1 < len(accounts):
+            time.sleep(inter_account_delay)
+    return multi_account_result(results)
+
+
+def multi_account_result(results: list[dict]) -> dict:
+    automatic = sum(result['status'] == 'AUTOMATIC_BROWSING' for result in results)
+    cooldown = sum(result['status'] == 'LOGIN_COOLDOWN' for result in results)
+    not_due = sum(result['status'] == 'BROWSE_NOT_DUE' for result in results)
+    deferred = sum(result['status'] == 'BATCH_DEFERRED' for result in results)
+    batch_cooldown = sum(result['status'] == 'BATCH_COOLDOWN' for result in results)
+    return {'status': 'MULTI_ACCOUNT_COMPLETE', 'total': len(results),
+            'automatic_browsing': automatic, 'cooldown': cooldown,
+            'not_due': not_due, 'deferred': deferred,
+            'batch_cooldown': batch_cooldown,
+            'failed': len(results) - automatic - cooldown - not_due
+                      - deferred - batch_cooldown,
+            'results': results}

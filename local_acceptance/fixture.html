@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; connect-src 'self'; base-uri 'none'">
+<title>LOCAL FIXTURE - NOT X OR OUTLOOK</title>
+<style>
+body {font: 19px system-ui; margin: 2rem; color: #202430; background: #edf2ef}
+main {width: min(85vw, 660px); background: white; padding: 1.5rem}
+button,input {font: inherit; padding: .5rem; margin: .3rem} [hidden] {display:none}
+#feed {height: 110px; overflow: auto; border: 1px solid; padding: .5rem}
+</style>
+<main><h1>LOCAL FIXTURE - NOT X OR OUTLOOK</h1>
+<section id="auth">
+<form id="login-form" novalidate>
+<label>Fixture account <input id="fixture-login" autocomplete="off" required></label>
+<label>Fixture password <input id="fixture-password" type="password" autocomplete="off" required></label>
+<button id="login" type="submit">Begin synthetic sign-in</button>
+</form>
+<p id="login-error" role="alert" hidden></p>
+<button id="factor" hidden>Simulate TOTP success</button>
+<button id="mail" hidden>Simulate mailbox verification</button>
+<p id="blocked" hidden>FIXTURE_CHALLENGE_UNCONFIRMED</p>
+</section>
+<section id="app" hidden>
+<p id="identity">FIXTURE_ACCOUNT</p>
+<button id="section-a">Fixture section A</button><button id="section-b">Fixture section B</button>
+<div id="feed" tabindex="0"><strong id="section">A</strong><div style="height:420px">Fixture timeline</div></div>
+<label for="query">Fixture query</label><input id="query" autocomplete="off">
+<p id="result" hidden></p>
+<button id="follow">Simulate follow of FIXTURE_TARGET</button><p id="following" hidden>FIXTURE_TARGET_FOLLOWED</p>
+</section></main>
+<script>
+const element = id => document.getElementById(id);
+const scenario = '__FIXTURE_SCENARIO__';
+const show = id => element(id).hidden = false;
+const hide = id => element(id).hidden = true;
+function signedIn() {
+  hide('auth'); show('app'); localStorage.setItem('session', 'yes');
+  if (localStorage.getItem('followed') === 'yes') { show('following'); hide('follow'); }
+}
+if (['normal', 'interrupt'].includes(scenario) && localStorage.getItem('session') === 'yes') signedIn();
+function loginError(code) {
+  element('login-error').textContent = code;
+  show('login-error');
+}
+element('login-form').onsubmit = async event => {
+  event.preventDefault();
+  const button = element('login');
+  if (button.disabled) return;
+  hide('login-error');
+  const login = element('fixture-login').value.trim();
+  const password = element('fixture-password').value;
+  if (!login || !password) return loginError('LOGIN_FORM_INVALID');
+  button.disabled = true;
+  try {
+    const response = await fetch('/fixture-login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({login, password})
+    });
+    if (response.status === 401) return loginError('LOGIN_REJECTED');
+    if (!response.ok) return loginError('LOGIN_RETRYABLE');
+    hide('login-form');
+    if (scenario === 'unknown') show('blocked'); else show('factor');
+  } catch {
+    loginError('LOGIN_RETRYABLE');
+  } finally {
+    element('fixture-password').value = '';
+    button.disabled = false;
+  }
+};
+element('factor').onclick = () => { hide('factor'); show('mail'); };
+element('mail').onclick = signedIn;
+element('section-a').onclick = () => element('section').textContent = 'A';
+element('section-b').onclick = () => element('section').textContent = 'B';
+element('query').onkeydown = event => {
+  if (event.key !== 'Enter') return;
+  element('result').textContent = 'FIXTURE_RESULT: ' + element('query').value;
+  show('result');
+};
+element('follow').onclick = () => {
+  localStorage.setItem('followed', 'yes'); show('following'); hide('follow');
+};
+</script></html>

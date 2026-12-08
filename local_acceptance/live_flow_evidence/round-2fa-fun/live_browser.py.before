@@ -1,0 +1,281 @@
+"""Live X page login, persistent session validation, and finite browser-only browsing."""
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import TimeoutError as BrowserTimeout
+from playwright.sync_api import sync_playwright
+
+from accounts_config import AccountFileError, DeliveryAccount, load_delivery_accounts
+from persistence import save_session, session_state, state_db, transition
+
+X_ROOT = 'https://x.com/'
+TWO_FACTOR_ROOT = 'https://2fa.live/'
+LOGIN_LIMIT_MARKERS = ('临时限制你的登录', 'temporarily limited your login')
+PASSWORD_ERROR_MARKERS = ('密码错误', '密码不正确', 'incorrect password', 'wrong password')
+
+
+class LiveFlowError(RuntimeError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def page_path(url: str) -> str:
+    parsed = urlsplit(url)
+    return parsed.path or '/'
+
+
+def extract_2fa_code(text: str) -> str:
+    match = re.search(r'(?<!\d)(\d{6})(?!\d)', text)
+    if not match:
+        raise LiveFlowError('TWO_FACTOR_CODE_MISSING')
+    return match.group(1)
+
+
+def challenge_value(prompt: str, account: DeliveryAccount) -> str:
+    lowered = prompt.casefold()
+    if any(marker in lowered for marker in ('email', 'e-mail', '电子邮件', '邮件', '邮箱')):
+        return account.email
+    return account.login.lstrip('@')
+
+
+def windows_proxy() -> str | None:
+    if sys.platform != 'win32':
+        return None
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r'Software\Microsoft\Windows\CurrentVersion\Internet Settings') as key:
+        enabled = winreg.QueryValueEx(key, 'ProxyEnable')[0]
+        if not enabled:
+            return None
+        configured = winreg.QueryValueEx(key, 'ProxyServer')[0]
+    if '=' in configured:
+        values = dict(part.split('=', 1) for part in configured.split(';') if '=' in part)
+        configured = values.get('https') or values.get('http') or next(iter(values.values()))
+    if configured.startswith(('http://', 'https://', 'socks5://')):
+        return configured
+    return 'socks5://' + configured
+
+
+def configured_proxy(override: str | None) -> str | None:
+    return override or windows_proxy() or os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY')
+
+
+def has_login_limit(page) -> bool:
+    text = page.locator('body').inner_text(timeout=5000).casefold()
+    return any(marker.casefold() in text for marker in LOGIN_LIMIT_MARKERS)
+
+
+def is_authenticated(page) -> bool:
+    return page.locator('a[data-testid="AppTabBar_Home_Link"]').count() > 0
+
+
+def type_and_submit(page, field, value: str) -> None:
+    field.wait_for(state='visible', timeout=20_000)
+    field.click()
+    page.keyboard.press('Control+a')
+    page.keyboard.type(value, delay=25)
+    form = field.locator('xpath=ancestor::form')
+    button = form.locator('button[type="submit"]:visible')
+    if button.count() != 1:
+        raise LiveFlowError('LOGIN_SUBMIT_BUTTON_MISSING')
+    button.click()
+
+
+def wait_for_any(page, selectors: tuple[str, ...], timeout: int = 20_000):
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        for selector in selectors:
+            locator = page.locator(selector)
+            if locator.count() and locator.first.is_visible():
+                return selector, locator.first
+        if has_login_limit(page):
+            raise LiveFlowError('LOGIN_THROTTLED')
+        page.wait_for_timeout(250)
+    raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+
+
+def acquire_2fa_code(context, seed: str) -> str:
+    page = context.new_page()
+    try:
+        page.goto(TWO_FACTOR_ROOT, wait_until='domcontentloaded', timeout=45_000)
+        field = page.locator('#listToken')
+        field.wait_for(state='visible', timeout=15_000)
+        field.click()
+        page.keyboard.type(seed, delay=15)
+        page.locator('#submit').click()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                return extract_2fa_code(page.locator('#output').input_value())
+            except LiveFlowError:
+                page.wait_for_timeout(250)
+        raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
+    finally:
+        page.close()
+
+
+def login(page, context, account: DeliveryAccount, record) -> str:
+    page.goto(X_ROOT, wait_until='domcontentloaded', timeout=45_000)
+    page.wait_for_timeout(2_000)
+    if is_authenticated(page):
+        record('LOGIN_SESSION_RESTORED')
+        return 'READY'
+    if has_login_limit(page):
+        raise LiveFlowError('LOGIN_THROTTLED')
+
+    landing = page.locator('input[name="username"]:visible')
+    if landing.count():
+        record('LOGIN_IDENTIFIER')
+        type_and_submit(page, landing, account.login)
+
+    _, identity = wait_for_any(page, (
+        'input[name="username_or_email"]:visible',
+        'a[data-testid="AppTabBar_Home_Link"]',
+    ))
+    if is_authenticated(page):
+        record('LOGIN_SESSION_RESTORED')
+        return 'READY'
+    type_and_submit(page, identity, account.login)
+
+    selector, current = wait_for_any(page, (
+        'input[name="challenge_response"]:visible',
+        'input[name="password"]:not([inert]):visible',
+        'a[data-testid="AppTabBar_Home_Link"]',
+    ))
+    if is_authenticated(page):
+        record('LOGIN_CONFIRMED')
+        return 'READY'
+    if selector.startswith('input[name="challenge_response"]'):
+        record('LOGIN_KNOWLEDGE_CHECK')
+        prompt = current.locator('xpath=ancestor::form').inner_text()
+        type_and_submit(page, current, challenge_value(prompt, account))
+        page.wait_for_timeout(1_500)
+        _, current = wait_for_any(page, (
+            'input[name="password"]:not([inert]):visible',
+            'input[name="challenge_response"]:visible',
+        ))
+        if current.get_attribute('name') == 'challenge_response':
+            raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
+
+    record('LOGIN_PASSWORD')
+    type_and_submit(page, current, account.password)
+    page.wait_for_timeout(1_500)
+    if has_login_limit(page):
+        raise LiveFlowError('LOGIN_THROTTLED')
+    body = page.locator('body').inner_text(timeout=5000).casefold()
+    if any(marker in body for marker in PASSWORD_ERROR_MARKERS):
+        raise LiveFlowError('LOGIN_PASSWORD_REJECTED')
+    if is_authenticated(page):
+        record('LOGIN_CONFIRMED')
+        return 'READY'
+
+    selector, factor = wait_for_any(page, (
+        'input[autocomplete="one-time-code"]:visible',
+        'input[name*="code"]:visible',
+        'input[name="challenge_response"]:visible',
+        'a[data-testid="AppTabBar_Home_Link"]',
+    ))
+    if is_authenticated(page):
+        record('LOGIN_CONFIRMED')
+        return 'READY'
+    record('TWO_FACTOR_REQUEST')
+    code = acquire_2fa_code(context, account.factor)
+    record('TWO_FACTOR_CODE_ACQUIRED')
+    type_and_submit(page, factor, code)
+    try:
+        page.locator('a[data-testid="AppTabBar_Home_Link"]').wait_for(timeout=25_000)
+    except BrowserTimeout as error:
+        raise LiveFlowError('TWO_FACTOR_REJECTED') from error
+    record('LOGIN_CONFIRMED')
+    return 'READY'
+
+
+def browse(page, record, cycles: int) -> None:
+    home = page.locator('a[data-testid="AppTabBar_Home_Link"]')
+    home.wait_for(state='visible', timeout=20_000)
+    home.click()
+    page.wait_for_timeout(2_000)
+    record('BROWSE_STARTED')
+    for _ in range(cycles):
+        page.mouse.wheel(0, 550)
+        page.wait_for_timeout(700)
+    explore = page.locator('a[data-testid="AppTabBar_Explore_Link"]')
+    if explore.count():
+        explore.click()
+        page.wait_for_timeout(2_000)
+        record('BROWSE_EXPLORE')
+        for _ in range(cycles):
+            page.mouse.wheel(0, 500)
+            page.wait_for_timeout(700)
+    record('AUTOMATIC_BROWSING')
+
+
+def run_live(account_file: Path, work: Path, account_index: int = 0,
+             channel: str = 'chrome', proxy: str | None = None,
+             browse_cycles: int = 2) -> dict:
+    accounts = load_delivery_accounts(account_file)
+    if account_index < 0 or account_index >= len(accounts):
+        raise AccountFileError([{'line': 0, 'code': 'ACCOUNT_INDEX_OUT_OF_RANGE'}])
+    account = accounts[account_index]
+    profile = work / 'profiles' / account.account_id
+    profile.mkdir(parents=True, exist_ok=True)
+    database = work / 'live-state.sqlite'
+    trace = []
+    with state_db(database) as db:
+        previous = session_state(db, account.account_id)
+        if previous and previous['state'] == 'LOGIN_THROTTLED' and previous['retry_at']:
+            retry_at = datetime.fromisoformat(previous['retry_at'])
+            if retry_at > datetime.now(timezone.utc):
+                return {'status': 'LOGIN_COOLDOWN', 'account_id': account.account_id,
+                        'trace': ['LOGIN_COOLDOWN'], 'retry_at': previous['retry_at']}
+
+        def record(state: str):
+            transition(db, account.account_id, state)
+            save_session(db, account.account_id, state, str(profile))
+            trace.append(state)
+
+        record('INITIALIZE')
+        launch = {'channel': channel, 'headless': False,
+                  'viewport': {'width': 1280, 'height': 900},
+                  'args': ['--disable-quic']}
+        selected_proxy = configured_proxy(proxy)
+        if selected_proxy:
+            launch['proxy'] = {'server': selected_proxy}
+        try:
+            with sync_playwright() as playwright:
+                context = playwright.chromium.launch_persistent_context(profile, **launch)
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    record('BROWSER_START')
+                    login(page, context, account, record)
+                    browse(page, record, max(1, browse_cycles))
+                    save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
+                                 success=True)
+                    return {'status': 'AUTOMATIC_BROWSING',
+                            'account_id': account.account_id, 'trace': trace,
+                            'path': page_path(page.url)}
+                finally:
+                    context.close()
+        except LiveFlowError as error:
+            retry_at = None
+            if error.code == 'LOGIN_THROTTLED':
+                retry_at = datetime.now(timezone.utc) + timedelta(hours=1)
+            save_session(db, account.account_id, error.code, str(profile),
+                         error_code=error.code, retry_at=retry_at)
+            trace.append(error.code)
+            return {'status': error.code, 'account_id': account.account_id,
+                    'trace': trace,
+                    **({'retry_at': retry_at.isoformat()} if retry_at else {})}
+        except (BrowserError, OSError) as error:
+            code = 'BROWSER_ERROR'
+            save_session(db, account.account_id, code, str(profile), error_code=code)
+            trace.append(code)
+            return {'status': code, 'account_id': account.account_id,
+                    'trace': trace, 'error_type': type(error).__name__}

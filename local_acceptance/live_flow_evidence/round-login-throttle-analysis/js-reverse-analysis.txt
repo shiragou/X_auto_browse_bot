@@ -1,0 +1,25 @@
+JS-Reverse 与兼容性分析（脱敏）
+日期：2026-12-08
+
+1. 真实登录页状态
+- /i/flow/login 重定向到 /i/jf/onboarding/web?mode=login。
+- 可见字段为 username_or_email 与 password；password 初始带 inert 属性，页面先启用账号阶段，再启用密码阶段。
+- 提交控件是 Jetfuel 自定义 div/p“继续”，不是标准 button[type=submit]。
+
+2. 请求与会话信号
+- 初始化包含 /i/flow/login、/i/jf/onboarding/web、/onboarding/referrer.json、/1.1/flow/timeline.json 和 passkey_one_fa。
+- 初始 Cookie 名称包含 gt、guest_id、guest_id_ads、guest_id_marketing、personalization_id、external_referer、__cuid；证据不保存值。
+- Jetfuel 页面脚本提交时生成 x-jf-client-theme、x-jf-v、accept-language、x-twitter-client-language、timezone 和 $castle_token。
+- 脚本包含 guest_refresh 与 had_x_guest_token 事件字段，说明访客上下文异常会进入刷新/遥测路径。
+
+3. 自动化检测相关脚本
+- entry-client-logged-out 脚本读取 navigator.webdriver 并记录 webdriver 性能事件。
+- DCjKryHQ.js 包含 HeadlessChrome|puppeteer 分类规则。
+- 页面遥测读取 hardwareConcurrency、deviceMemory、语言和时区等环境属性。
+- 当前实现不修改 navigator.webdriver，不注入 stealth，不伪造 Castle/Arkose/Cloudflare 信号。
+
+4. 根因与处理
+- 原流程把 Jetfuel 页误当旧式登录，重复选择 username_or_email；真实页密码框 inert 状态未纳入判断。
+- 原多账号流程在一个账号限流后仍继续同一出口下的后续账号。
+- 修复为：按 inert 状态匹配真实阶段；每阶段只提交一次；等待 gt；限流/安全挑战/既有冷却触发六小时批次门禁；剩余账号延后。
+- Playwright 控制时 navigator.webdriver=true。现已按 DrissionPage 4.1.1.4 官方接口迁移浏览器启动、元素查找、输入点击、标签页、Cookie 和监听器；仍不隐藏自动化标志。

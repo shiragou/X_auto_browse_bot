@@ -1,0 +1,7 @@
+DrissionPage 迁移说明
+- 依赖固定为 DrissionPage==4.1.1.4；生产源码不再导入 Playwright。
+- browser_runtime.py 统一创建独立 user-data-dir、独立调试端口、代理、headless 与 Chrome/Chromium 路径。
+- browser_executor.py 改为本地 HTTP fixture + DrissionPage，不再依赖请求路由拦截。
+- live_browser.py 使用 ChromiumTab.get()/ele()/eles()/actions/input()/cookies()/listen 及 Chromium.new_tab()。
+- 关闭浏览器时等待并清理本次启动的进程树，避免 Windows 档案文件锁影响重启。
+- 保留 Jetfuel inert 阶段、2FA 页面、SQLite 恢复、账号与批次冷却、脱敏诊断。

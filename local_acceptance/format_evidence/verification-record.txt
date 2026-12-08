@@ -1,0 +1,35 @@
+Verification record - delivery format diagnostics only
+PARENT_PATH=<not supplied>; PARENT_SHA256=<not supplied>; NEXT_REVISION=<not supplied>; CANDIDATE_PATH=<not supplied>
+Source absolute=F:\X_auto_browse_bot\accounts.txt; relative=accounts.txt; bytes=294; SHA-256 before=EF9E33CE3014B3552F3FB13ECD2E1D6208DC08B74649B7A350D7BA418EC30836; raw data not logged
+> python -B main.py audit ../accounts.txt
+stdout: {"accepted": 0, "issues": [{"code": "DELIVERY_SHAPE_UNKNOWN", "format": null, "fourth_pipe_fields": 1, "line": 1, "outer_fields": 7}], "rejected": 1}
+exit=2 expected=2
+> python -B main.py audit sample-accounts.txt
+stdout: {"accepted": 1, "issues": [], "rejected": 0}
+exit=0 expected=0
+> python -B -m unittest -v test_delivery_format test_acceptance
+stderr: test_delivery_shapes_are_diagnosed_but_never_accepted (test_delivery_format.DeliveryFormatTests.test_delivery_shapes_are_diagnosed_but_never_accepted) ... ok
+stderr: test_reports_only_line_and_code (test_acceptance.AccountsTests.test_reports_only_line_and_code) ... ok
+stderr: test_browser_launch_error_is_recorded (test_acceptance.BrowserTests.test_browser_launch_error_is_recorded) ... ok
+stderr: test_interrupted_follow_reconciles_from_page_after_restart (test_acceptance.BrowserTests.test_interrupted_follow_reconciles_from_page_after_restart) ... ok
+stderr: test_normal_fixture (test_acceptance.BrowserTests.test_normal_fixture) ... ok
+stderr: test_unknown_challenge_pauses_before_tasks (test_acceptance.BrowserTests.test_unknown_challenge_pauses_before_tasks) ... ok
+stderr: test_phase_boundaries_and_week (test_acceptance.ScheduleTests.test_phase_boundaries_and_week) ... ok
+stderr: 
+stderr: ----------------------------------------------------------------------
+stderr: Ran 7 tests in 5.857s
+stderr: 
+stderr: OK
+exit=0 expected=0
+> powershell -NoProfile -File F:\X_auto_browse_bot\local_acceptance\format_evidence\rollback-copy.ps1
+stdout: original=1859D8980E972134B29C65524C54F194E8DA5C56CBED3DC85EA6F6F925367322 restored=1859D8980E972134B29C65524C54F194E8DA5C56CBED3DC85EA6F6F925367322 byte_identical=True path=F:\X_auto_browse_bot\local_acceptance\format_evidence\accounts_config.restored.py
+exit=0 expected=0
+Source SHA-256 after=EF9E33CE3014B3552F3FB13ECD2E1D6208DC08B74649B7A350D7BA418EC30836; byte_identical=True
+Judgement: delivery shapes diagnosed without materializing credentials. Real login and authorization: NOT RUN. No live configuration changed.
+artifact=local_acceptance/accounts_config.py; bytes=2465; SHA-256=2806ECAECA019A1BA8DDF022C932CCFA3E30A96EEEEA8E75E480255FA62824D9; first line="""Validate account-file shape without returning passwords or token fields."""
+artifact=local_acceptance/test_delivery_format.py; bytes=1869; SHA-256=01EDADE46FA8ABB291C242F65557994AC2BBF3B2A750FCC3BC819C8EC95CABF8; first line="""Delimiter diagnostics use only synthetic account strings."""
+artifact=local_acceptance/format_evidence/accounts_config.original.py; bytes=1423; SHA-256=1859D8980E972134B29C65524C54F194E8DA5C56CBED3DC85EA6F6F925367322; first line="""Validate account-file shape without returning passwords or token fields."""
+artifact=local_acceptance/format_evidence/accounts_config.restored.py; bytes=1423; SHA-256=1859D8980E972134B29C65524C54F194E8DA5C56CBED3DC85EA6F6F925367322; first line="""Validate account-file shape without returning passwords or token fields."""
+artifact=local_acceptance/format_evidence/rollback-copy.ps1; bytes=704; SHA-256=344C86972F42D801C258790B86EDEFB268E79121ED368D7869A96A67D63827F5; first line=$ErrorActionPreference = 'Stop'
+artifact=local_acceptance/format_evidence/verify.ps1; bytes=2860; SHA-256=7A6B37F441A1B03B946A400488F00D35002AE4FF07C06A2D708D4B32C68CB69B; first line=$ErrorActionPreference = 'Stop'
+artifact=local_acceptance/format_evidence/change.diff; bytes=1722; SHA-256=4E07FDEB55CA9971A4B2B01474CC2A4F5CF0C91D2E94F1AB2C1271D2001BD120; first line=--- original/accounts_config.py

@@ -1,0 +1,1549 @@
+--- a/live_browser.py
++++ b/live_browser.py
+@@ -8,15 +8,16 @@
+ from pathlib import Path
+ from urllib.parse import urlsplit
+ 
+-from playwright.sync_api import Error as BrowserError
+-from playwright.sync_api import TimeoutError as BrowserTimeout
+-from playwright.sync_api import sync_playwright
++from DrissionPage.errors import BaseError as BrowserError
+ 
+ from accounts_config import AccountFileError, DeliveryAccount, load_delivery_accounts
+-from persistence import save_session, session_state, state_db, transition
++from browser_runtime import close_browser, launch_browser
++from persistence import (clear_gate, gate_state, save_gate, save_session,
++                         session_state, state_db, transition)
+ from scheduler import account_day, phase, weekly_due
+ 
+ X_ROOT = 'https://x.com/'
++LOGIN_ROOT = 'https://x.com/i/flow/login'
+ TWO_FACTOR_ROOT = 'https://2fa.fun/'
+ LOGIN_LIMIT_MARKERS = ('临时限制你的登录', 'temporarily limited your login')
+ PASSWORD_ERROR_MARKERS = ('密码错误', '密码不正确', 'incorrect password', 'wrong password')
+@@ -33,6 +34,10 @@
+ COOLDOWN_STATES = (
+     'LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE', 'LOGIN_STAGE_TIMEOUT',
+ )
++BATCH_GATE_KEY = 'login_batch'
++BATCH_COOLDOWN_STATES = ('LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE')
++BATCH_STOP_STATES = BATCH_COOLDOWN_STATES + ('LOGIN_COOLDOWN',)
++LOGIN_COOLDOWN = timedelta(hours=6)
+ 
+ 
+ class LiveFlowError(RuntimeError):
+@@ -84,9 +89,16 @@
+ 
+ def visible_page_text(page) -> str:
+     try:
+-        return page.locator('body').inner_text(timeout=5000).casefold()
++        body = page.ele('css:body', timeout=.5)
++        return body.text.casefold() if body else ''
+     except BrowserError:
+         return ''
++
++
++def visible_elements(page, selector: str):
++    selector = selector.replace(':visible', '')
++    return [element for element in page.eles(f'css:{selector}', timeout=.1)
++            if element.states.is_displayed and element.states.has_rect]
+ 
+ 
+ def has_login_limit(page, text: str | None = None) -> bool:
+@@ -100,8 +112,7 @@
+     if any(marker.casefold() in text for marker in SAFETY_CHALLENGE_MARKERS):
+         return 'LOGIN_SAFETY_CHALLENGE'
+     for selector in SAFETY_CHALLENGE_SELECTORS:
+-        locator = page.locator(selector)
+-        if locator.count() and locator.first.is_visible():
++        if visible_elements(page, selector):
+             return 'LOGIN_SAFETY_CHALLENGE'
+     if '/i/ocf_arkose_challenge' in page.url:
+         return 'LOGIN_SAFETY_CHALLENGE'
+@@ -109,28 +120,81 @@
+ 
+ 
+ def is_authenticated(page) -> bool:
+-    home = page.locator('a[data-testid="AppTabBar_Home_Link"]')
+-    return home.count() > 0 and home.first.is_visible()
+-
+-
+-def type_and_submit(page, field, value: str) -> None:
++    return bool(visible_elements(page, 'a[data-testid="AppTabBar_Home_Link"]'))
++
++
++def cookie_snapshot(page) -> dict:
++    names = sorted({cookie['name'] for cookie in page.cookies(all_domains=True)})
++    return {'cookie_names': names, 'has_guest_token': 'gt' in names,
++            'has_authenticated_cookie': 'auth_token' in names,
++            'path': page_path(page.url)}
++
++
++def attach_login_network_diagnostics(page, diagnostics: dict) -> None:
++    diagnostics.setdefault('network', [])
++    page.listen.start(targets=('onboarding', '/i/jf/', '/1.1/flow/'))
++
++
++def drain_login_network_diagnostics(page, diagnostics: dict) -> None:
++    events = diagnostics.setdefault('network', [])
++    try:
++        packets = page.listen.steps(timeout=.01, gap=1)
++        for item in packets:
++            for packet in item if isinstance(item, (list, tuple)) else (item,):
++                parsed = urlsplit(packet.url)
++                if parsed.hostname not in ('x.com', 'jf.x.com', 'api.x.com'):
++                    continue
++                if len(events) >= 40:
++                    return
++                events.append({'method': packet.method,
++                               'status': packet.response.status,
++                               'host': parsed.hostname, 'path': parsed.path})
++    except BrowserError:
++        return
++
++
++def wait_for_guest_context(page, timeout: int = 15_000) -> dict:
++    deadline = time.monotonic() + timeout / 1000
++    snapshot = cookie_snapshot(page)
++    while time.monotonic() < deadline and not snapshot['has_guest_token']:
++        time.sleep(.25)
++        snapshot = cookie_snapshot(page)
++    return snapshot
++
++
++def type_field(page, field, value: str) -> None:
+     if not isinstance(value, str) or not value.strip():
+         raise LiveFlowError('LOGIN_FORM_INVALID')
+-    field.wait_for(state='visible', timeout=20_000)
+-    if not field.is_enabled():
++    if (not field.states.is_displayed or not field.states.has_rect
++            or not field.states.is_enabled):
+         raise LiveFlowError('LOGIN_FORM_INVALID')
+-    field.click()
+-    page.keyboard.press('Control+a')
+-    page.keyboard.type(value, delay=25)
+-    form = field.locator('xpath=ancestor::form')
+-    if form.count() != 1:
++    page.actions.move_to(field, duration=.1).click()
++    field.input(value, clear=True)
++
++
++def click_continue(page) -> None:
++    for label in ('继续', 'Continue', '下一步', 'Next'):
++        xpath = ('xpath://*[self::button or self::div or self::p]'
++                 f'[normalize-space(.)="{label}"]')
++        for candidate in page.eles(xpath, timeout=.1):
++            if candidate.states.is_displayed and candidate.states.has_rect:
++                page.actions.move_to(candidate, duration=.1).click()
++                return
++    raise LiveFlowError('LOGIN_FORM_INVALID')
++
++
++def type_and_submit(page, field, value: str) -> None:
++    type_field(page, field, value)
++    form = field.ele('xpath:ancestor::form[1]', timeout=.1)
++    if not form:
+         raise LiveFlowError('LOGIN_FORM_INVALID')
+-    button = form.locator('button[type="submit"]:visible')
+-    if button.count() != 1:
+-        raise LiveFlowError('LOGIN_FORM_INVALID')
+-    if not button.is_enabled():
+-        raise LiveFlowError('LOGIN_FORM_INVALID')
+-    button.click()
++    buttons = [button for button in form.eles('css:button[type="submit"]', timeout=.1)
++               if button.states.is_displayed and button.states.has_rect
++               and button.states.is_enabled]
++    if len(buttons) == 1:
++        page.actions.move_to(buttons[0], duration=.1).click()
++        return
++    click_continue(page)
+ 
+ 
+ def wait_for_any(page, selectors: tuple[str, ...], timeout: int = 20_000):
+@@ -140,42 +204,80 @@
+         if signal:
+             raise LiveFlowError(signal)
+         for selector in selectors:
+-            locator = page.locator(selector)
+-            if locator.count() and locator.first.is_visible():
+-                return selector, locator.first
++            elements = visible_elements(page, selector)
++            if elements:
++                return selector, elements[0]
+         text = visible_page_text(page)
+         if has_login_limit(page, text):
+             raise LiveFlowError('LOGIN_THROTTLED')
+-        page.wait_for_timeout(250)
++        time.sleep(.25)
+     raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+ 
+ 
+-def acquire_2fa_code(context, seed: str) -> str:
+-    page = context.new_page()
++def acquire_2fa_code(browser, seed: str) -> str:
++    page = browser.new_tab(background=False)
+     try:
+-        page.goto(TWO_FACTOR_ROOT, wait_until='domcontentloaded', timeout=45_000)
+-        field = page.locator('#SECRET2FA')
+-        field.wait_for(state='visible', timeout=15_000)
+-        field.click()
+-        page.keyboard.type(seed, delay=15)
+-        page.locator('#form_secret button[type="submit"]').click()
+-        output = page.locator('input[placeholder="验证码"]')
+-        output.wait_for(state='visible', timeout=15_000)
++        if not page.get(TWO_FACTOR_ROOT, timeout=45):
++            raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
++        field = wait_for_any(page, ('#SECRET2FA',), timeout=15_000)[1]
++        type_field(page, field, seed)
++        button = wait_for_any(page, ('#form_secret button[type="submit"]',),
++                              timeout=15_000)[1]
++        page.actions.move_to(button, duration=.1).click()
++        output = wait_for_any(page, ('input[placeholder="验证码"]',),
++                              timeout=15_000)[1]
+         deadline = time.monotonic() + 15
+         while time.monotonic() < deadline:
+             try:
+-                return extract_2fa_code(output.input_value())
++                return extract_2fa_code(output.property('value') or '')
+             except LiveFlowError:
+-                page.wait_for_timeout(250)
++                time.sleep(.25)
+         raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
+     finally:
+         page.close()
+ 
+ 
+-def login(page, context, account: DeliveryAccount, record) -> str:
+-    page.goto(X_ROOT, wait_until='domcontentloaded', timeout=45_000)
+-    page.wait_for_timeout(2_000)
++def field_prompt(page, field) -> str:
++    form = field.ele('xpath:ancestor::form[1]', timeout=.1)
++    return form.text if form else visible_page_text(page)
++
++
++def is_factor_prompt(prompt: str) -> bool:
++    lowered = prompt.casefold()
++    return any(marker in lowered for marker in (
++        'verification code', 'authentication code', 'authenticator',
++        'two-factor', '2fa', '验证码', '身份验证代码',
++    ))
++
++
++def finish_two_factor(page, browser, account: DeliveryAccount, record,
++                      factor) -> str:
++    record('TWO_FACTOR_REQUEST')
++    code = acquire_2fa_code(browser, account.factor)
++    record('TWO_FACTOR_CODE_ACQUIRED')
++    type_and_submit(page, factor, code)
++    try:
++        wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
++                     timeout=25_000)
++    except LiveFlowError as error:
++        if error.code == 'LOGIN_STAGE_TIMEOUT':
++            raise LiveFlowError('TWO_FACTOR_REJECTED') from error
++        raise
++    record('LOGIN_CONFIRMED')
++    return 'READY'
++
++
++def login(page, browser, account: DeliveryAccount, record,
++          diagnostics: dict | None = None) -> str:
++    diagnostics = diagnostics if diagnostics is not None else {}
++    diagnostics['submit_count'] = 0
++    attach_login_network_diagnostics(page, diagnostics)
++    if not page.get(LOGIN_ROOT, timeout=45):
++        raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
++    time.sleep(1.5)
++    diagnostics['entry'] = cookie_snapshot(page)
+     if is_authenticated(page):
++        diagnostics['flow'] = 'restored'
+         record('LOGIN_SESSION_RESTORED')
+         return 'READY'
+     text = visible_page_text(page)
+@@ -185,98 +287,162 @@
+     if signal:
+         raise LiveFlowError(signal)
+ 
+-    landing = page.locator('input[name="username"]:visible')
+-    if landing.count():
+-        record('LOGIN_IDENTIFIER')
+-        type_and_submit(page, landing, account.login)
+-
+-    _, identity = wait_for_any(page, (
++    wait_for_any(page, (
+         'input[name="username_or_email"]:visible',
+-        'input[name="challenge_response"]:visible',
++        'input[name="username"]:visible',
+         'input[name="password"]:not([inert]):visible',
+         'a[data-testid="AppTabBar_Home_Link"]',
+     ))
+-    if is_authenticated(page):
+-        record('LOGIN_SESSION_RESTORED')
+-        return 'READY'
+-    if identity.get_attribute('name') in ('username', 'username_or_email'):
++    jetfuel_user = visible_elements(page, 'input[name="username_or_email"]')
++    jetfuel_password = visible_elements(page, 'input[name="password"]')
++    if jetfuel_user and jetfuel_password:
++        diagnostics['flow'] = 'jetfuel'
++        diagnostics['guest_context'] = wait_for_guest_context(page)
++        if not diagnostics['guest_context']['has_guest_token']:
++            raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
++        record('LOGIN_IDENTIFIER')
++        type_field(page, jetfuel_user[0], account.login)
++        active_password = visible_elements(
++            page, 'input[name="password"]:not([inert])')
++        if active_password:
++            record('LOGIN_PASSWORD')
++            type_field(page, active_password[0], account.password)
++            diagnostics['pre_submit'] = cookie_snapshot(page)
++            click_continue(page)
++            diagnostics['submit_count'] += 1
++        else:
++            diagnostics['flow'] = 'jetfuel_staged'
++            click_continue(page)
++            diagnostics['submit_count'] += 1
++            selector, current = wait_for_any(page, (
++                'input[name="password"]:not([inert]):visible',
++                'input[name="challenge_response"]:visible',
++                'a[data-testid="AppTabBar_Home_Link"]',
++            ), timeout=30_000)
++            if is_authenticated(page):
++                diagnostics['post_login'] = cookie_snapshot(page)
++                record('LOGIN_CONFIRMED')
++                return 'READY'
++            if selector.startswith('input[name="challenge_response"]'):
++                prompt = field_prompt(page, current)
++                if is_factor_prompt(prompt):
++                    result = finish_two_factor(page, browser, account, record, current)
++                    diagnostics['submit_count'] += 1
++                    diagnostics['post_login'] = cookie_snapshot(page)
++                    return result
++                record('LOGIN_KNOWLEDGE_CHECK')
++                type_and_submit(page, current, challenge_value(prompt, account))
++                diagnostics['submit_count'] += 1
++                selector, current = wait_for_any(page, (
++                    'input[name="password"]:not([inert]):visible',
++                    'input[name="challenge_response"]:visible',
++                ))
++                if selector.startswith('input[name="challenge_response"]'):
++                    raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
++            record('LOGIN_PASSWORD')
++            type_and_submit(page, current, account.password)
++            diagnostics['submit_count'] += 1
++        selector, current = wait_for_any(page, (
++            'input[autocomplete="one-time-code"]:visible',
++            'input[name*="code"]:visible',
++            'input[name="challenge_response"]:visible',
++            'a[data-testid="AppTabBar_Home_Link"]',
++        ), timeout=30_000)
++    else:
++        diagnostics['flow'] = 'legacy'
++        landing = visible_elements(page, 'input[name="username"]')
++        identity = landing[0] if landing else jetfuel_user[0]
++        record('LOGIN_IDENTIFIER')
+         type_and_submit(page, identity, account.login)
++        diagnostics['submit_count'] += 1
+         selector, current = wait_for_any(page, (
++            'input[name="username_or_email"]:visible',
+             'input[name="challenge_response"]:visible',
+             'input[name="password"]:not([inert]):visible',
+             'a[data-testid="AppTabBar_Home_Link"]',
+         ))
+-    else:
+-        selector, current = identity.get_attribute('name'), identity
+-    if is_authenticated(page):
+-        record('LOGIN_CONFIRMED')
+-        return 'READY'
+-    if selector.startswith('input[name="challenge_response"]'):
+-        record('LOGIN_KNOWLEDGE_CHECK')
+-        prompt = current.locator('xpath=ancestor::form').inner_text()
+-        type_and_submit(page, current, challenge_value(prompt, account))
+-        page.wait_for_timeout(1_500)
+-        _, current = wait_for_any(page, (
+-            'input[name="password"]:not([inert]):visible',
++        if is_authenticated(page):
++            diagnostics['post_login'] = cookie_snapshot(page)
++            record('LOGIN_CONFIRMED')
++            return 'READY'
++        if selector.startswith('input[name="username_or_email"]'):
++            type_and_submit(page, current, account.login)
++            diagnostics['submit_count'] += 1
++            selector, current = wait_for_any(page, (
++                'input[name="challenge_response"]:visible',
++                'input[name="password"]:not([inert]):visible',
++                'a[data-testid="AppTabBar_Home_Link"]',
++            ))
++            if is_authenticated(page):
++                diagnostics['post_login'] = cookie_snapshot(page)
++                record('LOGIN_CONFIRMED')
++                return 'READY'
++        if selector.startswith('input[name="challenge_response"]'):
++            record('LOGIN_KNOWLEDGE_CHECK')
++            type_and_submit(page, current,
++                            challenge_value(field_prompt(page, current), account))
++            diagnostics['submit_count'] += 1
++            _, current = wait_for_any(page, (
++                'input[name="password"]:not([inert]):visible',
++                'input[name="challenge_response"]:visible',
++            ))
++            if current.attr('name') == 'challenge_response':
++                raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
++        record('LOGIN_PASSWORD')
++        type_and_submit(page, current, account.password)
++        diagnostics['submit_count'] += 1
++        selector, current = wait_for_any(page, (
++            'input[autocomplete="one-time-code"]:visible',
++            'input[name*="code"]:visible',
+             'input[name="challenge_response"]:visible',
+-        ))
+-        if current.get_attribute('name') == 'challenge_response':
+-            raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
+-
+-    record('LOGIN_PASSWORD')
+-    type_and_submit(page, current, account.password)
+-    page.wait_for_timeout(1_500)
+-    text = visible_page_text(page)
+-    if has_login_limit(page, text):
+-        raise LiveFlowError('LOGIN_THROTTLED')
+-    signal = safety_signal(page)
+-    if signal:
+-        raise LiveFlowError(signal)
++            'a[data-testid="AppTabBar_Home_Link"]',
++        ), timeout=30_000)
++
+     body = visible_page_text(page)
+     if any(marker in body for marker in PASSWORD_ERROR_MARKERS):
+         raise LiveFlowError('LOGIN_PASSWORD_REJECTED')
+     if is_authenticated(page):
++        diagnostics['post_login'] = cookie_snapshot(page)
+         record('LOGIN_CONFIRMED')
+         return 'READY'
+-
+-    selector, factor = wait_for_any(page, (
+-        'input[autocomplete="one-time-code"]:visible',
+-        'input[name*="code"]:visible',
+-        'input[name="challenge_response"]:visible',
+-        'a[data-testid="AppTabBar_Home_Link"]',
+-    ))
+-    if is_authenticated(page):
+-        record('LOGIN_CONFIRMED')
+-        return 'READY'
+-    record('TWO_FACTOR_REQUEST')
+-    code = acquire_2fa_code(context, account.factor)
+-    record('TWO_FACTOR_CODE_ACQUIRED')
+-    type_and_submit(page, factor, code)
+-    try:
+-        page.locator('a[data-testid="AppTabBar_Home_Link"]').wait_for(timeout=25_000)
+-    except BrowserTimeout as error:
+-        raise LiveFlowError('TWO_FACTOR_REJECTED') from error
+-    record('LOGIN_CONFIRMED')
+-    return 'READY'
++    if current.attr('name') == 'challenge_response':
++        prompt = field_prompt(page, current)
++        if not is_factor_prompt(prompt):
++            record('LOGIN_KNOWLEDGE_CHECK')
++            type_and_submit(page, current, challenge_value(prompt, account))
++            diagnostics['submit_count'] += 1
++            selector, current = wait_for_any(page, (
++                'input[autocomplete="one-time-code"]:visible',
++                'input[name*="code"]:visible',
++                'a[data-testid="AppTabBar_Home_Link"]',
++            ), timeout=30_000)
++            if is_authenticated(page):
++                diagnostics['post_login'] = cookie_snapshot(page)
++                record('LOGIN_CONFIRMED')
++                return 'READY'
++    result = finish_two_factor(page, browser, account, record, current)
++    diagnostics['submit_count'] += 1
++    diagnostics['post_login'] = cookie_snapshot(page)
++    return result
+ 
+ 
+ def browse(page, record, cycles: int) -> None:
+-    home = page.locator('a[data-testid="AppTabBar_Home_Link"]')
+-    home.wait_for(state='visible', timeout=20_000)
+-    home.click()
+-    page.wait_for_timeout(2_000)
++    home = wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
++                        timeout=20_000)[1]
++    page.actions.move_to(home, duration=.1).click()
++    time.sleep(2)
+     record('BROWSE_STARTED')
+     for _ in range(cycles):
+-        page.mouse.wheel(0, 550)
+-        page.wait_for_timeout(700)
+-    explore = page.locator('a[data-testid="AppTabBar_Explore_Link"]')
+-    if explore.count():
+-        explore.click()
+-        page.wait_for_timeout(2_000)
++        page.actions.scroll(delta_y=550)
++        time.sleep(.7)
++    explore = visible_elements(page, 'a[data-testid="AppTabBar_Explore_Link"]')
++    if explore:
++        page.actions.move_to(explore[0], duration=.1).click()
++        time.sleep(2)
+         record('BROWSE_EXPLORE')
+         for _ in range(cycles):
+-            page.mouse.wheel(0, 500)
+-            page.wait_for_timeout(700)
++            page.actions.scroll(delta_y=500)
++            time.sleep(.7)
+     record('AUTOMATIC_BROWSING')
+ 
+ 
+@@ -293,6 +459,15 @@
+         return datetime.fromisoformat(value)
+     except ValueError:
+         return None
++
++
++def cooldown_deadline(record: dict) -> datetime | None:
++    retry_at = parse_timestamp(record.get('retry_at'))
++    updated_at = parse_timestamp(record.get('updated_at'))
++    values = [retry_at, updated_at + LOGIN_COOLDOWN if updated_at else None]
++    deadlines = [stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
++                 for stamp in values if stamp]
++    return max(deadlines) if deadlines else None
+ 
+ 
+ def scheduled_plan(previous: dict | None, today: date | None = None):
+@@ -318,15 +493,22 @@
+     profile.mkdir(parents=True, exist_ok=True)
+     database = work / 'live-state.sqlite'
+     trace = []
++    diagnostics = {}
+     with state_db(database) as db:
++        gate = gate_state(db, BATCH_GATE_KEY)
++        gate_retry = cooldown_deadline(gate) if gate else None
++        if gate and gate_retry and gate_retry > datetime.now(timezone.utc):
++            return {'status': 'BATCH_COOLDOWN', 'account_id': account.account_id,
++                    'trace': ['BATCH_COOLDOWN'],
++                    'retry_at': gate_retry.isoformat()}
++        if gate:
++            clear_gate(db, BATCH_GATE_KEY)
+         previous = session_state(db, account.account_id)
+         if previous and previous['state'] in COOLDOWN_STATES and previous['retry_at']:
+-            retry_at = parse_timestamp(previous['retry_at'])
+-            if retry_at and retry_at.tzinfo is None:
+-                retry_at = retry_at.replace(tzinfo=timezone.utc)
++            retry_at = cooldown_deadline(previous)
+             if retry_at and retry_at > datetime.now(timezone.utc):
+                 return {'status': 'LOGIN_COOLDOWN', 'account_id': account.account_id,
+-                        'trace': ['LOGIN_COOLDOWN'], 'retry_at': previous['retry_at']}
++                        'trace': ['LOGIN_COOLDOWN'], 'retry_at': retry_at.isoformat()}
+ 
+         day, plan, due = scheduled_plan(previous)
+         if (previous and previous['state'] == 'AUTOMATIC_BROWSING'
+@@ -342,49 +524,69 @@
+             trace.append(state)
+ 
+         record('INITIALIZE')
+-        launch = {'channel': channel, 'headless': headless,
+-                  'viewport': {'width': 1280, 'height': 900}}
+         selected_proxy = configured_proxy(proxy)
+-        if selected_proxy:
+-            launch['proxy'] = {'server': selected_proxy}
++        browser = None
++        page = None
+         try:
+-            with sync_playwright() as playwright:
+-                context = playwright.chromium.launch_persistent_context(profile, **launch)
+-                try:
+-                    page = context.pages[0] if context.pages else context.new_page()
+-                    record('BROWSER_START')
+-                    login(page, context, account, record)
+-                    browse(page, record, max(1, browse_cycles))
+-                    save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
+-                                 browse_success=True)
+-                    return {'status': 'AUTOMATIC_BROWSING',
+-                            'account_id': account.account_id, 'trace': trace,
+-                            'path': page_path(page.url),
+-                            'plan': plan_payload(day, plan)}
+-                finally:
+-                    context.close()
++            browser = launch_browser(profile, channel, selected_proxy, headless)
++            page = browser.latest_tab
++            record('BROWSER_START')
++            login(page, browser, account, record, diagnostics)
++            browse(page, record, max(1, browse_cycles))
++            drain_login_network_diagnostics(page, diagnostics)
++            save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
++                         browse_success=True)
++            return {'status': 'AUTOMATIC_BROWSING',
++                    'account_id': account.account_id, 'trace': trace,
++                    'path': page_path(page.url),
++                    'diagnostics': diagnostics,
++                    'plan': plan_payload(day, plan)}
+         except LiveFlowError as error:
++            if page:
++                drain_login_network_diagnostics(page, diagnostics)
+             retry_at = None
+             if error.code in COOLDOWN_STATES:
+-                retry_at = datetime.now(timezone.utc) + timedelta(hours=1)
++                retry_at = datetime.now(timezone.utc) + LOGIN_COOLDOWN
++            if error.code in BATCH_COOLDOWN_STATES:
++                save_gate(db, BATCH_GATE_KEY, error.code, retry_at)
+             save_session(db, account.account_id, error.code, str(profile),
+                          error_code=error.code, retry_at=retry_at)
+             trace.append(error.code)
+             return {'status': error.code, 'account_id': account.account_id,
+-                    'trace': trace,
++                    'trace': trace, 'diagnostics': diagnostics,
+                     **({'retry_at': retry_at.isoformat()} if retry_at else {})}
+         except (BrowserError, OSError, RuntimeError) as error:
+-            code = 'BROWSE_ERROR' if isinstance(error, RuntimeError) else 'BROWSER_ERROR'
++            code = ('BROWSE_ERROR' if 'BROWSER_START' in trace
++                    and isinstance(error, RuntimeError) else 'BROWSER_ERROR')
+             save_session(db, account.account_id, code, str(profile), error_code=code)
+             trace.append(code)
+             return {'status': code, 'account_id': account.account_id,
+                     'trace': trace, 'error_type': type(error).__name__}
++        finally:
++            if browser:
++                close_browser(browser)
+ 
+ 
+ def run_live_all(account_file: Path, work: Path, channel: str = 'chrome',
+-                 proxy: str | None = None, browse_cycles: int = 2) -> dict:
++                 proxy: str | None = None, browse_cycles: int = 2,
++                 inter_account_delay: int = 30) -> dict:
+     accounts = load_delivery_accounts(account_file)
++    work.mkdir(parents=True, exist_ok=True)
+     results = []
++    database = work / 'live-state.sqlite'
++    with state_db(database) as db:
++        gate = gate_state(db, BATCH_GATE_KEY)
++        retry_at = cooldown_deadline(gate) if gate else None
++        if gate and retry_at and retry_at > datetime.now(timezone.utc):
++            results = [
++                {'status': 'BATCH_COOLDOWN', 'account_id': account.account_id,
++                 'trace': ['BATCH_COOLDOWN'], 'retry_at': retry_at.isoformat()}
++                for account in accounts
++            ]
++            return multi_account_result(results)
++        if gate:
++            clear_gate(db, BATCH_GATE_KEY)
++
+     for account_index, account in enumerate(accounts):
+         try:
+             result = run_live(account_file, work, account_index, channel, proxy,
+@@ -395,11 +597,35 @@
+                       'trace': ['LOCAL_STATE_ERROR'],
+                       'error_type': type(error).__name__}
+         results.append(result)
++        if result['status'] in BATCH_STOP_STATES:
++            retry_at = parse_timestamp(result.get('retry_at'))
++            if not retry_at:
++                retry_at = datetime.now(timezone.utc) + LOGIN_COOLDOWN
++            with state_db(database) as db:
++                save_gate(db, BATCH_GATE_KEY, result['status'], retry_at)
++            for deferred in accounts[account_index + 1:]:
++                results.append({
++                    'status': 'BATCH_DEFERRED',
++                    'account_id': deferred.account_id,
++                    'trace': ['BATCH_DEFERRED'],
++                    'retry_at': retry_at.isoformat(),
++                })
++            break
++        if inter_account_delay > 0 and account_index + 1 < len(accounts):
++            time.sleep(inter_account_delay)
++    return multi_account_result(results)
++
++
++def multi_account_result(results: list[dict]) -> dict:
+     automatic = sum(result['status'] == 'AUTOMATIC_BROWSING' for result in results)
+     cooldown = sum(result['status'] == 'LOGIN_COOLDOWN' for result in results)
+     not_due = sum(result['status'] == 'BROWSE_NOT_DUE' for result in results)
++    deferred = sum(result['status'] == 'BATCH_DEFERRED' for result in results)
++    batch_cooldown = sum(result['status'] == 'BATCH_COOLDOWN' for result in results)
+     return {'status': 'MULTI_ACCOUNT_COMPLETE', 'total': len(results),
+             'automatic_browsing': automatic, 'cooldown': cooldown,
+-            'not_due': not_due,
+-            'failed': len(results) - automatic - cooldown - not_due,
++            'not_due': not_due, 'deferred': deferred,
++            'batch_cooldown': batch_cooldown,
++            'failed': len(results) - automatic - cooldown - not_due
++                      - deferred - batch_cooldown,
+             'results': results}
+--- a/persistence.py
++++ b/persistence.py
+@@ -12,6 +12,9 @@
+         db.execute('CREATE TABLE IF NOT EXISTS run (key TEXT PRIMARY KEY, state TEXT NOT NULL)')
+         db.execute('CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, key TEXT, state TEXT)')
+         db.execute('CREATE TABLE IF NOT EXISTS action (key TEXT PRIMARY KEY, state TEXT NOT NULL)')
++        db.execute('''CREATE TABLE IF NOT EXISTS gate (
++            key TEXT PRIMARY KEY, state TEXT NOT NULL,
++            retry_at TEXT, updated_at TEXT NOT NULL)''')
+         db.execute('''CREATE TABLE IF NOT EXISTS session (
+             key TEXT PRIMARY KEY, state TEXT NOT NULL, profile_path TEXT NOT NULL,
+             updated_at TEXT NOT NULL, last_error TEXT, retry_at TEXT,
+@@ -82,3 +85,28 @@
+     names = ('state', 'profile_path', 'updated_at', 'last_error', 'retry_at',
+              'first_success', 'last_login', 'last_browse')
+     return dict(zip(names, row))
++
++
++def save_gate(db: sqlite3.Connection, key: str, state: str, retry_at=None) -> None:
++    now = datetime.now(timezone.utc).isoformat()
++    retry = retry_at.isoformat() if retry_at else None
++    with db:
++        db.execute('''INSERT INTO gate (key, state, retry_at, updated_at)
++                      VALUES (?, ?, ?, ?)
++                      ON CONFLICT(key) DO UPDATE SET
++                        state=excluded.state, retry_at=excluded.retry_at,
++                        updated_at=excluded.updated_at''',
++                   (key, state, retry, now))
++
++
++def gate_state(db: sqlite3.Connection, key: str) -> dict | None:
++    row = db.execute('SELECT state, retry_at, updated_at FROM gate WHERE key=?',
++                     (key,)).fetchone()
++    if not row:
++        return None
++    return dict(zip(('state', 'retry_at', 'updated_at'), row))
++
++
++def clear_gate(db: sqlite3.Connection, key: str) -> None:
++    with db:
++        db.execute('DELETE FROM gate WHERE key=?', (key,))
+--- a/main.py
++++ b/main.py
+@@ -6,7 +6,7 @@
+ import tempfile
+ from pathlib import Path
+ 
+-from playwright.sync_api import Error as BrowserError
++from DrissionPage.errors import BaseError as BrowserError
+ 
+ from accounts_config import AccountFileError, audit_accounts
+ from auth_fixture import validate_session
+@@ -66,6 +66,7 @@
+     live.add_argument('--channel', choices=('chrome', 'chromium'), default='chrome')
+     live.add_argument('--proxy')
+     live.add_argument('--browse-cycles', type=int, default=2)
++    live.add_argument('--inter-account-delay', type=int, default=30)
+     args = parser.parse_args(argv)
+     try:
+         if args.command == 'audit':
+@@ -81,15 +82,17 @@
+         else:
+             if args.all:
+                 report = run_live_all(args.account_file, args.work_dir,
+-                                      args.channel, args.proxy, args.browse_cycles)
++                                      args.channel, args.proxy, args.browse_cycles,
++                                      args.inter_account_delay)
+                 code = (20 if report['failed'] else
+-                        10 if report['cooldown'] else
++                        10 if report['cooldown'] or report['batch_cooldown'] else
+                         19 if report['not_due'] else 0)
+             else:
+                 report = run_live(args.account_file, args.work_dir, args.account_index,
+                                   args.channel, args.proxy, args.browse_cycles)
+                 code = {
+                     'AUTOMATIC_BROWSING': 0, 'LOGIN_COOLDOWN': 10,
++                    'BATCH_COOLDOWN': 10,
+                     'LOGIN_THROTTLED': 11, 'LOGIN_PASSWORD_REJECTED': 12,
+                     'LOGIN_KNOWLEDGE_CHECK_REJECTED': 13,
+                     'TWO_FACTOR_REJECTED': 14, 'LOGIN_SAFETY_CHALLENGE': 16,
+--- a/README.md
++++ b/README.md
+@@ -1,8 +1,8 @@
+ # 本地验收程序（不是 X / Outlook 客户端）
+ 
+-`main.py demo` 启动真实 Chrome，用独立临时档案打开 Playwright 本地拦截并填充的合成页面，不请求 X 或微软站点。页面统一标识为 `LOCAL FIXTURE - NOT X OR OUTLOOK`。登录、TOTP、邮箱验证和关注均为合成状态，不读取任何真实密码或令牌。`audit` 可按原方案校验账号文件，输出只含统计、行号和错误码。
++`main.py demo` 通过 DrissionPage 启动真实 Chrome，用独立临时档案打开本地 HTTP 合成页面，不请求 X 或微软站点。页面统一标识为 `LOCAL FIXTURE - NOT X OR OUTLOOK`。登录、TOTP、邮箱验证和关注均为合成状态，不读取任何真实密码或令牌。`audit` 可按原方案校验账号文件，输出只含统计、行号和错误码。
+ 
+-前提：Python 3.12、`requirements.txt` 中的 Playwright 和可启动的 Chrome；默认 `chrome` 通道。此目录内运行：
++前提：Python 3.12、`requirements.txt` 中的 DrissionPage 4.1.1.4 和可启动的 Chrome；默认 `chrome` 通道。此目录内运行：
+ 
+ - `python -B main.py demo`：完整合成会话。`--scenario unknown` 返回 3（等待人工核对），`--scenario interrupt` 返回 4（动作待核对）。
+ - `python -B main.py audit ../accounts.txt`：结构检查；有拒绝行时返回 2，不把账号交给浏览器。
+@@ -26,12 +26,12 @@
+ 
+ `python -B main.py live ../accounts.txt` 使用六段 `---` 账号记录、账号独立持久化档案和系统代理访问 X 正常网页。流程只在页面表单中输入账号、密码和验证信息；遇到账号确认页时按页面文案选择用户名或邮箱。需要 TOTP 时在独立标签页打开 `2fa.fun`，提交第六字段并读取六位验证码。登录成功后保存 SQLite 会话状态，打开首页和探索页并滚动，最终状态为 `AUTOMATIC_BROWSING`。
+ 
+-`python -B main.py live ../accounts.txt --all` 按文件顺序逐账号运行，不并发；每个账号使用独立档案和 SQLite 状态，一个账号失败或处于冷却期时继续下一个。汇总仅输出账号哈希、状态、轨迹和计数，不输出原始账号或凭据。
++`python -B main.py live ../accounts.txt --all` 按文件顺序逐账号运行，不并发；每个账号使用独立档案和 SQLite 状态，账号之间默认间隔 30 秒，可用 `--inter-account-delay` 调整。若任一账号出现登录限流、可见安全挑战或仍处于登录冷却，程序写入六小时批次门禁并停止后续登录；剩余账号标为 `BATCH_DEFERRED`，重启后门禁未过期则全部返回 `BATCH_COOLDOWN`，不启动浏览器。单账号入口同样遵守已持久化的批次门禁。汇总仅输出账号哈希、状态、轨迹、脱敏诊断和计数，不输出原始账号或凭据。
+ 
+-多账号汇总区分 `automatic_browsing`、`cooldown`、`not_due` 和真正的 `failed`；仅冷却或本周未到调度时间不再误报为任务失败。
++多账号汇总区分 `automatic_browsing`、`cooldown`、`batch_cooldown`、`deferred`、`not_due` 和真正的 `failed`；批次门禁、延后、单账号冷却或本周未到调度时间不误报为任务失败。
+ 
+ 程序不注入 stealth 指纹、不修改 `navigator`、不拦截或伪造风控请求，也不绕过 CAPTCHA/Arkose/Cloudflare。检测到可见安全验证、Arkose 路由、验证码 iframe、异常活动提示或登录限流时，立即停止该账号并写入冷却状态；使用原生 Chrome/Chromium、独立档案、顺序执行和页面可见等待来降低误报与重复提交，而不是规避检测。
+ 
+ live 入口在登录确认后写入 `first_success` / `last_login`，随后按照 `scheduler.py` 计算账号阶段计划；首次成功或跨周时启动浏览，同一周已经完成浏览时返回 `BROWSE_NOT_DUE`，不会重复提交登录。浏览成功写入 `last_browse`，页面/任务异常分别保存为 `BROWSER_ERROR` 或 `BROWSE_ERROR`，重启后由 SQLite 状态和独立档案恢复判断。
+ 
+-登录限制、密码错误、账号确认失败、2FA 失败和浏览器故障分别保存为稳定错误码。`LOGIN_THROTTLED` 设置一小时冷却；冷却期内重启返回 `LOGIN_COOLDOWN`，不会再次提交凭据。运行结果只含账号哈希、状态和状态轨迹，不输出原始字段。第四、第五字段仅完成格式映射，不注入 Cookie，也不用于后台接口。
++登录限制、密码错误、账号确认失败、2FA 失败和浏览器故障分别保存为稳定错误码。Jetfuel 登录页会先等待访客上下文；密码字段可用时在同一表单填写用户名和密码后提交，密码字段带 `inert` 时严格按页面启用顺序分别提交，不重复提交同一阶段。`LOGIN_THROTTLED` 设置六小时单账号及批次冷却，冷却期内不会再次提交凭据。运行结果只含账号哈希、状态、状态轨迹、Cookie 名称/布尔状态以及登录端点的方法、状态码和路径等脱敏诊断，不输出原始字段、Cookie 值、查询参数或请求体。第四、第五字段仅完成格式映射，不注入 Cookie，也不用于后台接口。
+--- a/test_live_browser_integration.py
++++ b/test_live_browser_integration.py
+@@ -1,17 +1,21 @@
+-"""Browser integration of the production live state machine against local pages."""
++"""DrissionPage integration of the production live state machine on local pages."""
+ import tempfile
+ import threading
+ import unittest
++import warnings
+ from http.server import BaseHTTPRequestHandler, HTTPServer
+ from pathlib import Path
+ from unittest.mock import patch
+ 
+-from playwright.sync_api import sync_playwright
+-
+ from accounts_config import load_delivery_accounts
+-from live_browser import browse, login, run_live
++from browser_runtime import close_browser, launch_browser
++from live_browser import LiveFlowError, browse, login, run_live
+ from persistence import session_state, state_db
+ 
++warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
++
++ROW = ('Fixture---synthetic-password---fixture@example.invalid---'
++       'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
+ 
+ X_HTML = '''<!doctype html><html><body><main id="app"></main><script>
+ const app=document.getElementById('app');
+@@ -41,10 +45,33 @@
+ form('username');
+ </script></body></html>'''
+ 
++JETFUEL_HTML = '''<!doctype html><html><body><main id="app"><form>
++<input name="username_or_email"><input name="password" type="password">
++<div id="continue"><p>Continue</p></div></form></main><script>
++setTimeout(()=>document.cookie='gt=fixture-guest;path=/',150);
++document.getElementById('continue').onclick=()=>{app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a><a data-testid="AppTabBar_Explore_Link" href="#explore">Explore</a>'}};
++</script></body></html>'''
++
++JETFUEL_STAGED_HTML = '''<!doctype html><html><body><main id="app"><form>
++<input name="username_or_email"><input name="password" type="password" inert>
++<div id="continue"><p>Continue</p></div></form></main><script>
++document.cookie='gt=fixture-guest;path=/';
++document.getElementById('continue').onclick=()=>{const password=document.querySelector('[name="password"]');if(password.hasAttribute('inert')){password.removeAttribute('inert');return}app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}};
++</script></body></html>'''
++
+ 
+ class LiveFixtureHandler(BaseHTTPRequestHandler):
+     def do_GET(self):
+-        body = TWO_FACTOR_HTML if self.path.startswith('/2fa') else X_HTML
++        if self.path.startswith('/2fa'):
++            body = TWO_FACTOR_HTML
++        elif self.path.startswith('/direct'):
++            body = DIRECT_PASSWORD_HTML
++        elif self.path.startswith('/jetfuel-staged'):
++            body = JETFUEL_STAGED_HTML
++        elif self.path.startswith('/jetfuel'):
++            body = JETFUEL_HTML
++        else:
++            body = X_HTML
+         encoded = body.encode('utf-8')
+         self.send_response(200)
+         self.send_header('Content-Type', 'text/html; charset=utf-8')
+@@ -57,38 +84,54 @@
+ 
+ 
+ class LiveBrowserIntegrationTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.server = HTTPServer(('127.0.0.1', 0), LiveFixtureHandler)
++        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
++        cls.thread.start()
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.server.shutdown()
++        cls.server.server_close()
++        cls.thread.join(timeout=5)
++
++    def url(self, path=''):
++        return f'http://127.0.0.1:{self.server.server_port}/{path}'
++
++    @staticmethod
++    def account(root: Path):
++        account_file = root / 'accounts.txt'
++        account_file.write_text(ROW, encoding='utf-8')
++        return account_file, load_delivery_accounts(account_file)[0]
++
++    def run_login(self, path: str, root: Path, diagnostics=None):
++        _, account = self.account(root)
++        trace = []
++        browser = launch_browser(root / 'profile', headless=True)
++        try:
++            with patch('live_browser.LOGIN_ROOT', self.url(path)), \
++                 patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')):
++                result = login(browser.latest_tab, browser, account, trace.append,
++                               diagnostics)
++            return result, trace
++        finally:
++            close_browser(browser)
++
+     def test_login_2fa_and_browse_state_sequence(self):
+-        row = ('Fixture---synthetic-password---fixture@example.invalid---'
+-               'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
+         with tempfile.TemporaryDirectory() as directory:
+             root = Path(directory)
+-            account_file = root / 'accounts.txt'
+-            account_file.write_text(row, encoding='utf-8')
+-            account = load_delivery_accounts(account_file)[0]
++            _, account = self.account(root)
+             trace = []
+-            with sync_playwright() as playwright:
+-                context = playwright.chromium.launch_persistent_context(
+-                    root / 'profile', channel='chrome', headless=True)
+-                try:
+-                    def route(route):
+-                        if route.request.url.startswith('https://fixture-x.invalid/'):
+-                            route.fulfill(status=200, content_type='text/html; charset=utf-8', body=X_HTML)
+-                        elif route.request.url.startswith('https://fixture-x-direct.invalid/'):
+-                            route.fulfill(status=200, content_type='text/html; charset=utf-8',
+-                                          body=DIRECT_PASSWORD_HTML)
+-                        elif route.request.url.startswith('https://fixture-2fa.invalid/'):
+-                            route.fulfill(status=200, content_type='text/html; charset=utf-8',
+-                                          body=TWO_FACTOR_HTML)
+-                        else:
+-                            route.abort()
+-                    context.route('**/*', route)
+-                    page = context.pages[0] if context.pages else context.new_page()
+-                    with patch('live_browser.X_ROOT', 'https://fixture-x.invalid/'), \
+-                         patch('live_browser.TWO_FACTOR_ROOT', 'https://fixture-2fa.invalid/'):
+-                        self.assertEqual(login(page, context, account, trace.append), 'READY')
+-                        browse(page, trace.append, 1)
+-                finally:
+-                    context.close()
++            browser = launch_browser(root / 'profile', headless=True)
++            try:
++                with patch('live_browser.LOGIN_ROOT', self.url()), \
++                     patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')):
++                    self.assertEqual(login(browser.latest_tab, browser, account,
++                                           trace.append), 'READY')
++                    browse(browser.latest_tab, trace.append, 1)
++            finally:
++                close_browser(browser)
+         self.assertEqual(trace, [
+             'LOGIN_IDENTIFIER', 'LOGIN_KNOWLEDGE_CHECK', 'LOGIN_PASSWORD',
+             'TWO_FACTOR_REQUEST', 'TWO_FACTOR_CODE_ACQUIRED', 'LOGIN_CONFIRMED',
+@@ -96,72 +139,82 @@
+         ])
+ 
+     def test_run_live_persists_login_and_starts_browsing(self):
+-        row = ('Fixture---synthetic-password---fixture@example.invalid---'
+-               'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
+-        server = HTTPServer(('127.0.0.1', 0), LiveFixtureHandler)
+-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+-        thread.start()
+-        try:
+-            with tempfile.TemporaryDirectory() as directory:
+-                root = Path(directory)
+-                account_file = root / 'accounts.txt'
+-                account_file.write_text(row, encoding='utf-8')
+-                work = root / 'work'
+-                x_root = f'http://127.0.0.1:{server.server_port}/'
+-                factor_root = f'http://127.0.0.1:{server.server_port}/2fa'
+-                with patch('live_browser.X_ROOT', x_root), \
+-                     patch('live_browser.TWO_FACTOR_ROOT', factor_root), \
+-                     patch('live_browser.configured_proxy', return_value=None):
+-                    result = run_live(account_file, work, browse_cycles=1,
+-                                      headless=True)
+-                account = load_delivery_accounts(account_file)[0]
+-                with state_db(work / 'live-state.sqlite') as db:
+-                    state = session_state(db, account.account_id)
+-        finally:
+-            server.shutdown()
+-            server.server_close()
+-            thread.join(timeout=5)
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            account_file, account = self.account(root)
++            work = root / 'work'
++            with patch('live_browser.LOGIN_ROOT', self.url()), \
++                 patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
++                 patch('live_browser.configured_proxy', return_value=None):
++                result = run_live(account_file, work, browse_cycles=1, headless=True)
++            with state_db(work / 'live-state.sqlite') as db:
++                state = session_state(db, account.account_id)
+         self.assertEqual(result['status'], 'AUTOMATIC_BROWSING')
+         self.assertIn('LOGIN_CONFIRMED', result['trace'])
+         self.assertIn('BROWSE_STARTED', result['trace'])
++        self.assertEqual(result['diagnostics']['flow'], 'legacy')
+         self.assertEqual(state['state'], 'AUTOMATIC_BROWSING')
+         self.assertIsNotNone(state['first_success'])
+         self.assertIsNotNone(state['last_login'])
+         self.assertIsNotNone(state['last_browse'])
+ 
+     def test_login_accepts_direct_password_after_identifier(self):
+-        row = ('Fixture---synthetic-password---fixture@example.invalid---'
+-               'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
+-        with tempfile.TemporaryDirectory() as directory:
+-            root = Path(directory)
+-            account_file = root / 'accounts.txt'
+-            account_file.write_text(row, encoding='utf-8')
+-            account = load_delivery_accounts(account_file)[0]
+-            trace = []
+-            with sync_playwright() as playwright:
+-                context = playwright.chromium.launch_persistent_context(
+-                    root / 'profile', channel='chrome', headless=True)
+-                try:
+-                    def route(route):
+-                        if route.request.url.startswith('https://fixture-x-direct.invalid/'):
+-                            route.fulfill(status=200, content_type='text/html; charset=utf-8',
+-                                          body=DIRECT_PASSWORD_HTML)
+-                        elif route.request.url.startswith('https://fixture-2fa.invalid/'):
+-                            route.fulfill(status=200, content_type='text/html; charset=utf-8',
+-                                          body=TWO_FACTOR_HTML)
+-                        else:
+-                            route.abort()
+-                    context.route('**/*', route)
+-                    page = context.pages[0] if context.pages else context.new_page()
+-                    with patch('live_browser.X_ROOT', 'https://fixture-x-direct.invalid/'), \
+-                         patch('live_browser.TWO_FACTOR_ROOT', 'https://fixture-2fa.invalid/'):
+-                        self.assertEqual(login(page, context, account, trace.append), 'READY')
+-                finally:
+-                    context.close()
++        with tempfile.TemporaryDirectory() as directory:
++            result, trace = self.run_login('direct', Path(directory))
++        self.assertEqual(result, 'READY')
+         self.assertIn('LOGIN_PASSWORD', trace)
+         self.assertIn('LOGIN_CONFIRMED', trace)
+ 
++    def test_jetfuel_submits_credentials_together_once(self):
++        diagnostics = {}
++        with tempfile.TemporaryDirectory() as directory:
++            result, trace = self.run_login('jetfuel', Path(directory), diagnostics)
++        self.assertEqual(result, 'READY')
++        self.assertEqual(diagnostics['flow'], 'jetfuel')
++        self.assertEqual(diagnostics['submit_count'], 2)
++        self.assertTrue(diagnostics['guest_context']['has_guest_token'])
++        self.assertEqual(trace, [
++            'LOGIN_IDENTIFIER', 'LOGIN_PASSWORD', 'TWO_FACTOR_REQUEST',
++            'TWO_FACTOR_CODE_ACQUIRED', 'LOGIN_CONFIRMED',
++        ])
++        rendered = str(diagnostics)
++        self.assertNotIn('synthetic-password', rendered)
++        self.assertNotIn('JBSWY3DPEHPK3PXP', rendered)
++
++    def test_jetfuel_missing_guest_context_stops_before_submission(self):
++        diagnostics = {}
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            _, account = self.account(root)
++            trace = []
++            browser = launch_browser(root / 'profile', headless=True)
++            try:
++                missing = {'cookie_names': [], 'has_guest_token': False,
++                           'has_authenticated_cookie': False, 'path': '/'}
++                with patch('live_browser.LOGIN_ROOT', self.url('jetfuel')), \
++                     patch('live_browser.wait_for_guest_context', return_value=missing):
++                    with self.assertRaisesRegex(LiveFlowError,
++                                                'LOGIN_STAGE_TIMEOUT'):
++                        login(browser.latest_tab, browser, account, trace.append,
++                              diagnostics)
++            finally:
++                close_browser(browser)
++        self.assertEqual(trace, [])
++        self.assertEqual(diagnostics['submit_count'], 0)
++
++    def test_jetfuel_staged_password_follows_inert_field_transition(self):
++        diagnostics = {}
++        with tempfile.TemporaryDirectory() as directory:
++            result, trace = self.run_login('jetfuel-staged', Path(directory),
++                                           diagnostics)
++        self.assertEqual(result, 'READY')
++        self.assertEqual(diagnostics['flow'], 'jetfuel_staged')
++        self.assertEqual(diagnostics['submit_count'], 3)
++        self.assertEqual(trace, [
++            'LOGIN_IDENTIFIER', 'LOGIN_PASSWORD', 'TWO_FACTOR_REQUEST',
++            'TWO_FACTOR_CODE_ACQUIRED', 'LOGIN_CONFIRMED',
++        ])
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+-
+--- a/test_live_flow.py
++++ b/test_live_flow.py
+@@ -2,14 +2,18 @@
+ import json
+ import tempfile
+ import unittest
++import warnings
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ from unittest.mock import call, patch
+ 
+ from accounts_config import AccountFileError, load_delivery_accounts
++from browser_runtime import close_browser, launch_browser
+ from live_browser import (TWO_FACTOR_ROOT, challenge_value, extract_2fa_code,
+                           run_live, run_live_all, safety_signal)
+-from persistence import save_session, session_state, state_db
++from persistence import gate_state, save_gate, save_session, session_state, state_db
++
++warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
+ 
+ 
+ ROW = ('Fixture---synthetic-password---fixture@example.invalid---'
+@@ -53,15 +57,14 @@
+             extract_2fa_code('no code')
+ 
+     def test_visible_safety_signal_is_detected_without_bypass(self):
+-        from playwright.sync_api import sync_playwright
+-        with sync_playwright() as playwright:
+-            browser = playwright.chromium.launch(channel='chrome', headless=True)
+-            page = browser.new_page()
++        with tempfile.TemporaryDirectory() as directory:
++            browser = launch_browser(Path(directory, 'profile'), headless=True)
+             try:
+-                page.set_content('<main>Verify you are human</main>')
++                page = browser.latest_tab
++                page.get('data:text/html,<main>Verify you are human</main>')
+                 self.assertEqual(safety_signal(page), 'LOGIN_SAFETY_CHALLENGE')
+             finally:
+-                browser.close()
++                close_browser(browser)
+ 
+ 
+ class LivePersistenceTests(unittest.TestCase):
+@@ -136,7 +139,8 @@
+                      'trace': ['AUTOMATIC_BROWSING']},
+                     {'status': 'LOGIN_COOLDOWN', 'account_id': loaded[1].account_id,
+                      'trace': ['LOGIN_COOLDOWN']}]) as runner:
+-                result = run_live_all(accounts, root / 'work', browse_cycles=1)
++                result = run_live_all(accounts, root / 'work', browse_cycles=1,
++                                      inter_account_delay=0)
+         self.assertEqual(runner.call_args_list, [
+             call(accounts, root / 'work', 0, 'chrome', None, 1),
+             call(accounts, root / 'work', 1, 'chrome', None, 1),
+@@ -165,16 +169,75 @@
+                     save_session(db, account.account_id, 'LOGIN_THROTTLED',
+                                  str(work / 'profiles' / account.account_id),
+                                  error_code='LOGIN_THROTTLED', retry_at=retry)
+-            result = run_live_all(accounts, work)
++            result = run_live_all(accounts, work, inter_account_delay=0)
+             with state_db(work / 'live-state.sqlite') as db:
+                 states = [session_state(db, account.account_id) for account in loaded]
+             profile_paths = [Path(state['profile_path']) for state in states]
+         self.assertEqual([item['status'] for item in result['results']],
+-                         ['LOGIN_COOLDOWN', 'LOGIN_COOLDOWN'])
++                         ['LOGIN_COOLDOWN', 'BATCH_DEFERRED'])
+         self.assertEqual(len(set(profile_paths)), 2)
+         self.assertTrue(all(path.name == account.account_id
+                             for path, account in zip(profile_paths, loaded)))
+ 
++    def test_throttle_opens_batch_gate_and_defers_remaining_accounts(self):
++        second = ('Fixture2---other-password---fixture2@example.invalid---'
++                  'other-auth---other-login---KRUGS4ZANFZSAYJA')
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            accounts = root / 'accounts.txt'
++            accounts.write_text(ROW + '\n' + second, encoding='utf-8')
++            loaded = load_delivery_accounts(accounts)
++            work = root / 'work'
++            with patch('live_browser.run_live', return_value={
++                    'status': 'LOGIN_THROTTLED',
++                    'account_id': loaded[0].account_id,
++                    'trace': ['LOGIN_THROTTLED']}) as runner:
++                result = run_live_all(accounts, work, inter_account_delay=0)
++            with state_db(work / 'live-state.sqlite') as db:
++                gate = gate_state(db, 'login_batch')
++        runner.assert_called_once_with(accounts, work, 0, 'chrome', None, 2)
++        self.assertEqual([item['status'] for item in result['results']],
++                         ['LOGIN_THROTTLED', 'BATCH_DEFERRED'])
++        self.assertEqual(result['deferred'], 1)
++        self.assertEqual(result['failed'], 1)
++        self.assertEqual(gate['state'], 'LOGIN_THROTTLED')
++        self.assertGreater(datetime.fromisoformat(gate['retry_at']),
++                           datetime.now(timezone.utc) + timedelta(hours=5))
++
++    def test_batch_gate_survives_restart_and_prevents_browser_launch(self):
++        second = ('Fixture2---other-password---fixture2@example.invalid---'
++                  'other-auth---other-login---KRUGS4ZANFZSAYJA')
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            accounts = root / 'accounts.txt'
++            accounts.write_text(ROW + '\n' + second, encoding='utf-8')
++            work = root / 'work'
++            work.mkdir()
++            retry = datetime.now(timezone.utc) + timedelta(minutes=30)
++            with state_db(work / 'live-state.sqlite') as db:
++                save_gate(db, 'login_batch', 'LOGIN_THROTTLED', retry)
++            with patch('live_browser.run_live') as runner:
++                result = run_live_all(accounts, work, inter_account_delay=0)
++        runner.assert_not_called()
++        self.assertEqual([item['status'] for item in result['results']],
++                         ['BATCH_COOLDOWN', 'BATCH_COOLDOWN'])
++        self.assertEqual(result['batch_cooldown'], 2)
++        self.assertEqual(result['failed'], 0)
++
++    def test_single_account_honors_persisted_batch_gate(self):
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            accounts = root / 'accounts.txt'
++            accounts.write_text(ROW, encoding='utf-8')
++            work = root / 'work'
++            work.mkdir()
++            retry = datetime.now(timezone.utc) + timedelta(minutes=30)
++            with state_db(work / 'live-state.sqlite') as db:
++                save_gate(db, 'login_batch', 'LOGIN_THROTTLED', retry)
++            result = run_live(accounts, work)
++        self.assertEqual(result['status'], 'BATCH_COOLDOWN')
++        self.assertEqual(result['trace'], ['BATCH_COOLDOWN'])
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+--- a/browser_executor.py
++++ b/browser_executor.py
+@@ -1,67 +1,124 @@
+-"""Route one synthetic page in a disposable/fixture-only Chrome profile."""
++"""Serve one synthetic page to DrissionPage in an isolated Chrome profile."""
++import json
+ import sqlite3
++import threading
++import time
+ from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, HTTPServer
+ from pathlib import Path
+ 
+-from playwright.sync_api import sync_playwright
++from browser_runtime import close_browser, free_local_port, launch_browser
+ 
+-URL = 'https://local-fixture.invalid/'
+ FIXTURE = Path(__file__).with_name('fixture.html')
+-SCENARIOS = {'normal', 'unknown', 'interrupt', 'invalid-form', 'login-rejected', 'login-unavailable'}
++SCENARIOS = {'normal', 'unknown', 'interrupt', 'invalid-form',
++             'login-rejected', 'login-unavailable'}
+ FIXTURE_LOGIN = 'fixture_account'
+ FIXTURE_PASSWORD = 'not-a-real-password'
+ 
+ 
+-def fulfill_login(route, scenario):
+-    if scenario == 'login-unavailable':
+-        status = 503
+-    elif scenario == 'login-rejected' or route.request.post_data_json != {
+-        'login': FIXTURE_LOGIN, 'password': FIXTURE_PASSWORD,
+-    }:
+-        status = 401
+-    else:
+-        status = 200
+-    route.fulfill(status=status, body='')
++class FixtureServer(HTTPServer):
++    allow_reuse_address = True
++
++
++def fixture_handler(body: str, scenario: str):
++    class Handler(BaseHTTPRequestHandler):
++        def do_GET(self):
++            if self.path != '/':
++                self.send_error(404)
++                return
++            encoded = body.encode('utf-8')
++            self.send_response(200)
++            self.send_header('Content-Type', 'text/html; charset=utf-8')
++            self.send_header('Content-Length', str(len(encoded)))
++            self.end_headers()
++            self.wfile.write(encoded)
++
++        def do_POST(self):
++            if self.path != '/fixture-login':
++                self.send_error(404)
++                return
++            length = int(self.headers.get('Content-Length', 0))
++            try:
++                submitted = json.loads(self.rfile.read(length) or b'{}')
++            except (json.JSONDecodeError, UnicodeDecodeError):
++                submitted = {}
++            if scenario == 'login-unavailable':
++                status = 503
++            elif scenario == 'login-rejected' or submitted != {
++                    'login': FIXTURE_LOGIN, 'password': FIXTURE_PASSWORD}:
++                status = 401
++            else:
++                status = 200
++            self.send_response(status)
++            self.send_header('Content-Length', '0')
++            self.end_headers()
++
++        def log_message(self, format, *args):
++            return
++
++    return Handler
++
++
++def fixture_port(work: Path) -> int:
++    path = work / 'fixture-port.txt'
++    if path.exists():
++        return int(path.read_text(encoding='ascii'))
++    port = free_local_port()
++    path.write_text(str(port), encoding='ascii')
++    return port
+ 
+ 
+ @contextmanager
+ def open_fixture(work: Path, scenario: str, channel: str):
+     if scenario not in SCENARIOS:
+         raise ValueError('INVALID_FIXTURE_SCENARIO')
+-    body = FIXTURE.read_text(encoding='utf-8-sig').replace('__FIXTURE_SCENARIO__', scenario)
++    body = FIXTURE.read_text(encoding='utf-8-sig').replace(
++        '__FIXTURE_SCENARIO__', scenario)
+     lock = sqlite3.connect(work / 'profile-lock.sqlite', timeout=0)
++    server = None
++    browser = None
++    thread = None
+     try:
+         lock.execute('BEGIN IMMEDIATE')
+-        with sync_playwright() as playwright:
+-            context = playwright.chromium.launch_persistent_context(
+-                work / 'fixture-profile', channel=channel, headless=True,
+-                viewport={'width': 1024, 'height': 768}, service_workers='block',
+-            )
+-            try:
+-                def route_fixture(route):
+-                    if route.request.url == URL and route.request.is_navigation_request():
+-                        route.fulfill(status=200, content_type='text/html; charset=utf-8', body=body)
+-                    elif route.request.url == URL + 'fixture-login' and route.request.method == 'POST':
+-                        fulfill_login(route, scenario)
+-                    else:
+-                        route.abort()
+-                context.route('**/*', route_fixture)
+-                page = context.pages[0] if context.pages else context.new_page()
+-                page.set_default_timeout(5000)
+-                page.goto(URL, wait_until='domcontentloaded')
+-                yield page
+-            finally:
+-                context.close()
++        port = fixture_port(work)
++        server = FixtureServer(('127.0.0.1', port), fixture_handler(body, scenario))
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        browser = launch_browser(work / 'fixture-profile', channel, headless=True)
++        page = browser.latest_tab
++        if not page.get(f'http://127.0.0.1:{port}/', timeout=15):
++            raise RuntimeError('FIXTURE_LOAD_FAILED')
++        yield page
+     finally:
++        if browser:
++            close_browser(browser)
++        if server:
++            server.shutdown()
++            server.server_close()
++        if thread:
++            thread.join(timeout=5)
+         lock.close()
+ 
+ 
++def visible(page, selector: str):
++    for element in page.eles(f'css:{selector}', timeout=.1):
++        if element.states.is_displayed and element.states.has_rect:
++            return element
++    return None
++
++
++def wait_visible(page, selectors: tuple[str, ...] | str, timeout: float = 5):
++    selectors = (selectors,) if isinstance(selectors, str) else selectors
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        for selector in selectors:
++            element = visible(page, selector)
++            if element:
++                return element
++        time.sleep(.05)
++    raise RuntimeError('FIXTURE_WAIT_TIMEOUT')
++
++
+ def click(page, selector: str) -> None:
+-    target = page.locator(selector)
+-    target.wait_for(state='visible')
+-    box = target.bounding_box()
+-    if not box:
+-        raise RuntimeError('FIXTURE_TARGET_NOT_VISIBLE')
+-    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+-    page.mouse.move(x, y, steps=3)
+-    page.mouse.click(x, y)
++    target = wait_visible(page, selector)
++    page.actions.move_to(target, duration=.1).click()
+--- a/auth_fixture.py
++++ b/auth_fixture.py
+@@ -1,33 +1,34 @@
+ """Synthetic authentication transitions; never requests credentials."""
+-from browser_executor import FIXTURE_LOGIN, FIXTURE_PASSWORD, click
++from browser_executor import (FIXTURE_LOGIN, FIXTURE_PASSWORD, click, visible,
++                              wait_visible)
+ 
+ 
+ def validate_session(page, record, scenario):
+-    if not page.locator('#identity').is_visible():
++    if not visible(page, '#identity'):
+         record('LOGIN')
+         click(page, '#fixture-login')
+-        page.keyboard.type(FIXTURE_LOGIN)
++        page.ele('#fixture-login').input(FIXTURE_LOGIN, clear=True)
+         if scenario != 'invalid-form':
+             click(page, '#fixture-password')
+-            page.keyboard.type(FIXTURE_PASSWORD)
++            page.ele('#fixture-password').input(FIXTURE_PASSWORD, clear=True)
+         click(page, '#login')
+-        page.locator('#login-error:visible, #blocked:visible, #factor:visible').wait_for()
+-        error = page.locator('#login-error')
+-        if error.is_visible():
+-            status = error.inner_text()
++        wait_visible(page, ('#login-error', '#blocked', '#factor'))
++        error = visible(page, '#login-error')
++        if error:
++            status = error.text
+             if status not in {'LOGIN_FORM_INVALID', 'LOGIN_REJECTED', 'LOGIN_RETRYABLE'}:
+                 status = 'PAUSED_REVIEW'
+             record(status)
+             return status
+-        if page.locator('#blocked').is_visible():
++        if visible(page, '#blocked'):
+             record('PAUSED_REVIEW')
+             return 'PAUSED_REVIEW'
+         record('TOTP_FIXTURE')
+         click(page, '#factor')
+         record('EMAIL_VERIFICATION_FIXTURE')
+         click(page, '#mail')
+-    identity = page.locator('#identity')
+-    if not identity.is_visible() or identity.inner_text() != 'FIXTURE_ACCOUNT':
++    identity = visible(page, '#identity')
++    if not identity or identity.text != 'FIXTURE_ACCOUNT':
+         record('PAUSED_REVIEW')
+         return 'PAUSED_REVIEW'
+     return 'READY'
+--- a/page_tasks.py
++++ b/page_tasks.py
+@@ -1,5 +1,7 @@
+ """Browser-side fixture actions, with explicit recovery from unknown results."""
+-from browser_executor import click
++from DrissionPage.common import Keys
++
++from browser_executor import click, visible, wait_visible
+ from persistence import action_state, begin_action, confirm_action
+ 
+ 
+@@ -7,28 +9,27 @@
+     record('BROWSE')
+     for section in ('A', 'B') if plan.sections else ('A',):
+         click(page, '#section-' + section.lower())
+-        if page.locator('#section').inner_text() != section:
++        if page.ele('#section').text != section:
+             raise RuntimeError('FIXTURE_SECTION_MISMATCH')
+         click(page, '#feed')
+-        page.mouse.wheel(0, 100)
++        page.scroll.down(100)
+     results = []
+     for index in range(plan.searches):
+         record('SEARCH_COLLECT')
+         query = f'fixture query {index + 1}'
+         click(page, '#query')
+-        page.keyboard.press('Control+a')
+-        page.keyboard.type(query)
+-        page.keyboard.press('Enter')
+-        result = page.locator('#result')
+-        result.wait_for(state='visible')
+-        text = result.inner_text()
++        field = page.ele('#query')
++        field.input(query, clear=True)
++        field.input(Keys.ENTER)
++        result = wait_visible(page, '#result')
++        text = result.text
+         if text != 'FIXTURE_RESULT: ' + query:
+             raise RuntimeError('FIXTURE_SEARCH_MISMATCH')
+         results.append(text)
+     if not plan.follow:
+         return 'COMPLETE', results
+     record('FOLLOW')
+-    already_followed = page.locator('#following').is_visible()
++    already_followed = bool(visible(page, '#following'))
+     if already_followed:
+         begin_action(db, action_key)
+         confirm_action(db, action_key)
+@@ -40,6 +41,6 @@
+         if scenario == 'interrupt':
+             record('PENDING_RECONCILIATION')
+             return 'PENDING_RECONCILIATION', results
+-        page.locator('#following').wait_for(state='visible')
++        wait_visible(page, '#following')
+         confirm_action(db, action_key)
+     return 'COMPLETE', results
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1 +1 @@
+-playwright==1.65.3
++DrissionPage==4.1.1.4
+--- a/browser_runtime.py
++++ b/browser_runtime.py
+@@ -0,0 +1,77 @@
++"""Shared DrissionPage Chromium launcher with isolated persistent profiles."""
++import os
++import shutil
++import socket
++import time
++from pathlib import Path
++
++import psutil
++from DrissionPage import Chromium, ChromiumOptions
++
++
++def free_local_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(('127.0.0.1', 0))
++        return sock.getsockname()[1]
++
++
++def chromium_executable() -> str | None:
++    configured = os.environ.get('CHROMIUM_PATH')
++    if configured and Path(configured).is_file():
++        return configured
++    discovered = shutil.which('chromium') or shutil.which('chromium-browser')
++    if discovered:
++        return discovered
++    candidates = [
++        Path(os.environ.get('LOCALAPPDATA', '')) / 'Chromium/Application/chrome.exe',
++        Path(os.environ.get('PROGRAMFILES', '')) / 'Chromium/Application/chrome.exe',
++        Path(os.environ.get('PROGRAMFILES(X86)', '')) / 'Chromium/Application/chrome.exe',
++    ]
++    return str(next((path for path in candidates if path.is_file()), '')) or None
++
++
++def launch_browser(profile: Path, channel: str = 'chrome',
++                   proxy: str | None = None, headless: bool = False) -> Chromium:
++    if channel not in ('chrome', 'chromium'):
++        raise RuntimeError('BROWSER_CHANNEL_INVALID')
++    profile.mkdir(parents=True, exist_ok=True)
++    options = ChromiumOptions(read_file=False)
++    options.set_user_data_path(str(profile.resolve()))
++    options.set_local_port(free_local_port())
++    options.set_timeouts(base=20, page_load=45, script=20)
++    options.set_load_mode('normal')
++    options.headless(headless)
++    if headless:
++        options.set_argument('--window-size', '1280,900')
++    if proxy:
++        options.set_proxy(proxy)
++    if channel == 'chromium':
++        executable = chromium_executable()
++        if not executable:
++            raise RuntimeError('CHROMIUM_EXECUTABLE_NOT_FOUND')
++        options.set_browser_path(executable)
++    return Chromium(options)
++
++
++def close_browser(browser: Chromium) -> None:
++    processes = []
++    try:
++        process = psutil.Process(browser.process_id)
++        processes = process.children(recursive=True) + [process]
++    except (psutil.NoSuchProcess, psutil.AccessDenied):
++        pass
++    browser.quit(timeout=10)
++    _, alive = psutil.wait_procs(processes, timeout=5)
++    for process in alive:
++        try:
++            process.terminate()
++        except (psutil.NoSuchProcess, psutil.AccessDenied):
++            pass
++    _, alive = psutil.wait_procs(alive, timeout=3)
++    for process in alive:
++        try:
++            process.kill()
++        except (psutil.NoSuchProcess, psutil.AccessDenied):
++            pass
++    psutil.wait_procs(alive, timeout=3)
++    time.sleep(.1)

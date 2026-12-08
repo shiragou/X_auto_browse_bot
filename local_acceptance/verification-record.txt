@@ -1,0 +1,48 @@
+Verification record - local fixture only
+PARENT_PATH=<not supplied>; PARENT_SHA256=<not supplied>; NEXT_REVISION=<not supplied>; CANDIDATE_PATH=<not supplied>
+Preflight: CodeGraph files unavailable (index not initialized); git status failed (not a Git repository); Chrome and Playwright 1.65.3 available.
+Source path=F:\X_auto_browse_bot\accounts.txt; bytes=294; original SHA-256=EF9E33CE3014B3552F3FB13ECD2E1D6208DC08B74649B7A350D7BA418EC30836; before=EF9E33CE3014B3552F3FB13ECD2E1D6208DC08B74649B7A350D7BA418EC30836
+> python -B main.py audit sample-accounts.txt
+stdout: {"accepted": 1, "issues": [], "rejected": 0}
+exit: 0
+> python -B main.py audit ../accounts.txt
+stdout: {"accepted": 0, "issues": [{"code": "FIELD_COUNT", "line": 1}], "rejected": 1}
+exit: 2
+> python -B main.py demo
+stdout: {"status": "COMPLETE", "trace": ["INITIALIZE", "BROWSER_START", "LOGIN", "TOTP_FIXTURE", "EMAIL_VERIFICATION_FIXTURE", "BROWSE", "SEARCH_COLLECT", "SEARCH_COLLECT", "SEARCH_COLLECT", "FOLLOW", "SETTLE", "SLEEP"], "visible_search_results": ["FIXTURE_RESULT: fixture query 1", "FIXTURE_RESULT: fixture query 2", "FIXTURE_RESULT: fixture query 3"]}
+exit: 0
+> python -B main.py demo --scenario unknown
+stdout: {"status": "PAUSED_REVIEW", "trace": ["INITIALIZE", "BROWSER_START", "LOGIN", "PAUSED_REVIEW"], "visible_search_results": []}
+exit: 3
+> python -B main.py demo --scenario interrupt --day 4
+stdout: {"status": "PENDING_RECONCILIATION", "trace": ["INITIALIZE", "BROWSER_START", "LOGIN", "TOTP_FIXTURE", "EMAIL_VERIFICATION_FIXTURE", "BROWSE", "FOLLOW", "PENDING_RECONCILIATION"], "visible_search_results": []}
+exit: 4
+> python -B -m unittest -v test_acceptance
+stderr: test_reports_only_line_and_code (test_acceptance.AccountsTests.test_reports_only_line_and_code) ... ok
+stderr: test_browser_launch_error_is_recorded (test_acceptance.BrowserTests.test_browser_launch_error_is_recorded) ... ok
+stderr: test_interrupted_follow_reconciles_from_page_after_restart (test_acceptance.BrowserTests.test_interrupted_follow_reconciles_from_page_after_restart) ... ok
+stderr: test_normal_fixture (test_acceptance.BrowserTests.test_normal_fixture) ... ok
+stderr: test_unknown_challenge_pauses_before_tasks (test_acceptance.BrowserTests.test_unknown_challenge_pauses_before_tasks) ... ok
+stderr: test_phase_boundaries_and_week (test_acceptance.ScheduleTests.test_phase_boundaries_and_week) ... ok
+stderr: 
+stderr: ----------------------------------------------------------------------
+stderr: Ran 6 tests in 6.229s
+stderr: 
+stderr: OK
+exit: 0
+Source after SHA-256=EF9E33CE3014B3552F3FB13ECD2E1D6208DC08B74649B7A350D7BA418EC30836; unchanged during this run=True; matches original=True
+Live X / Microsoft login, controls, actions and service deployment: NOT RUN. No rollback of original necessary: original opened read-only.
+artifact=local_acceptance/README.md; bytes=1546; SHA-256=17C2D3E0DD65EDE8B13E6BD5C1D868B71A1D2E5727FC9BC36ABA6559655FCA9D; first line=# 本地验收程序（不是 X / Outlook 客户端）
+artifact=local_acceptance/accounts_config.py; bytes=1423; SHA-256=1859D8980E972134B29C65524C54F194E8DA5C56CBED3DC85EA6F6F925367322; first line="""Validate account-file shape without returning passwords or token fields."""
+artifact=local_acceptance/auth_fixture.py; bytes=688; SHA-256=9A6537ED46313B464ABB219C455C14A5C6FC6C2D59EA9B4A7942A17003F0E29B; first line="""Synthetic authentication transitions; never requests credentials."""
+artifact=local_acceptance/browser_executor.py; bytes=2025; SHA-256=823876BEB7C6D1BEFFC5C98EF1A2E78465E6BFCB4889375566447703764E0ABC; first line="""Route one synthetic page in a disposable/fixture-only Chrome profile."""
+artifact=local_acceptance/fixture.html; bytes=2563; SHA-256=6947D166AC7CA80EA4641ED14C79684F964BA4F30BDBFA94D434E0CC3B21D14B; first line=<!doctype html>
+artifact=local_acceptance/main.py; bytes=2911; SHA-256=35B7B4F1C05C6840B75E1FBEE49827B590C53B69CE923B601A2170E2E3CC403F; first line="""Local acceptance CLI. There is no live-site or credential-loading mode."""
+artifact=local_acceptance/page_tasks.py; bytes=1803; SHA-256=C68D0618A36C43AA22573D9513E60FE89016A5896B9321581B2F851BC580DD3E; first line="""Browser-side fixture actions, with explicit recovery from unknown results."""
+artifact=local_acceptance/persistence.py; bytes=1445; SHA-256=B224A3B1640AF8195C50BA0DDF79C882F5164C469256AFCC5CBAD5247A1B958D; first line="""Fixture checkpoint store. Never invokes site operations from recovery code."""
+artifact=local_acceptance/requirements.txt; bytes=20; SHA-256=9D01FAC468454713FE312BCA0E7B7195287FD30514E435CD9B272A4A275FC002; first line=playwright==1.65.3
+artifact=local_acceptance/sample-accounts.txt; bytes=102; SHA-256=FFD4AB11E962CDD0930993DCA81561704F0BA169DFC343650DEB5FF4515DA8FE; first line=fixture_account:<X_PASSWORD_REF>:fixture@example.invalid:<MAIL_PASSWORD_REF>/<TOTP_SEED_REF>/-/-/-/-
+artifact=local_acceptance/scheduler.py; bytes=972; SHA-256=F115245994576C7BC83E0643816265B67353FE0303B0BD747C102D98CAF425A0; first line="""Local scheduling decisions. Calendar day 1 is the first successful login."""
+artifact=local_acceptance/test_acceptance.py; bytes=3966; SHA-256=87D28856B428C7DD2B085CC97939021C61847DA48F98B853AF4213BA237A54F7; first line=import tempfile
+artifact=local_acceptance/verify.ps1; bytes=3439; SHA-256=6C129CCA46B4A511DC5DE960BE37BE2C614DC8B276859849DB4006B3902EF006; first line=$ErrorActionPreference = 'Stop'
+Verification record integrity and first line are read back separately; self-hash not embedded.

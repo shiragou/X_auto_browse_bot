@@ -1,0 +1,56 @@
+Verification record - 2026-12-08
+workspace=F:\X_auto_browse_bot\local_acceptance
+source_accounts_sha256_before=A32C6C15C30900CAAB0B577103C1BA43B297BFF8951D04C0A30921C1C2F717D8
+source_accounts_sha256_after=A32C6C15C30900CAAB0B577103C1BA43B297BFF8951D04C0A30921C1C2F717D8
+accounts_byte_identical=True
+
+COMMAND RESULTS
+baseline focused tests: exit=1 (LOGIN_ROOT fixture mismatch before repair)
+live retest 1: exit=1 status=LOGIN_FORM_INVALID flow=legacy submit_count=1
+live retest 2: exit=1 status=LOGIN_THROTTLED flow=jetfuel_staged submit_count=1
+python -B -m py_compile ...: exit=0
+python -B main.py audit --structure-only ..\accounts.txt: exit=0 accepted=4 rejected=0
+python -B main.py live ..\accounts.txt --all --inter-account-delay 0: exit=10 expected batch_cooldown=4 browser_launched=false
+source Playwright scan: exit=0 matches=0
+redacted secret scan: exit=0 secret_leaks=0
+first Drission full suite: exit=1 (Windows profile cache lock); fixed process-tree shutdown
+recovery test repeated 3x: exit=0 each
+final unittest suite: exit=0 tests=32 duration=128.468s
+rollback.ps1 on rollback-verification copy: exit=0 rollback_ok=true
+python -m pip check: exit=1 (pre-existing global environment conflicts; see final report)
+
+ARTIFACT READ-BACK
+path=F:\X_auto_browse_bot\local_acceptance\browser_runtime.py | bytes=2692 | sha256=3FACD97186B06619A238DF0728F90EADB6044C72874354C80A193540AFEB8661 | first_line="""Shared DrissionPage Chromium launcher with isolated persistent profiles."""
+path=F:\X_auto_browse_bot\local_acceptance\browser_executor.py | bytes=4191 | sha256=561CFCCB63892A36ED8BE7385BE24DD6BB2BE5246F34FD574764D67D71B4E7F5 | first_line="""Serve one synthetic page to DrissionPage in an isolated Chrome profile."""
+path=F:\X_auto_browse_bot\local_acceptance\auth_fixture.py | bytes=1380 | sha256=CA1B6897EAA44B412689AEC688AE9F4BEE14D2E8CEBA10AAD2FC98197EC757ED | first_line="""Synthetic authentication transitions; never requests credentials."""
+path=F:\X_auto_browse_bot\local_acceptance\page_tasks.py | bytes=1774 | sha256=84FE48B43D9AE85F3970D3B83C21AC50534534A25AB23D2FC94B2E78FD3E192C | first_line="""Browser-side fixture actions, with explicit recovery from unknown results."""
+path=F:\X_auto_browse_bot\local_acceptance\live_browser.py | bytes=27765 | sha256=A16DDD0C1F86994BD63C9BB34C2C66FE5E13ED40C7C1E26C56C9E23B39C98CA7 | first_line="""Live X page login, persistent session validation, and finite browser-only browsing."""
+path=F:\X_auto_browse_bot\local_acceptance\persistence.py | bytes=5135 | sha256=0F0FBF2F38991CE4A5205B6D41A0D542C1F4AB24F65F312ACA32B308A626C8D5 | first_line="""Fixture checkpoint store. Never invokes site operations from recovery code."""
+path=F:\X_auto_browse_bot\local_acceptance\main.py | bytes=5290 | sha256=B7B272C42E1DF20EE28C15F71C313F969A08A205A3A7A6A3F87C68A71D0C4DF3 | first_line="""Local fixture checks plus an explicit persistent-profile live browser entry."""
+path=F:\X_auto_browse_bot\local_acceptance\requirements.txt | bytes=23 | sha256=71CFDD16DBF36A0B55CBF0DF2E187FFB3C0B97EBD6CE7F33035FFF874C6BC7A4 | first_line=DrissionPage==4.1.1.4
+path=F:\X_auto_browse_bot\local_acceptance\README.md | bytes=6183 | sha256=0EE396DA9AC8075217917EA76B21983237D8E294A5AC5802E2D1E2CC469D8416 | first_line=# 本地验收程序（不是 X / Outlook 客户端）
+path=F:\X_auto_browse_bot\local_acceptance\test_live_browser_integration.py | bytes=11099 | sha256=00AFE12BC6B771DA2572D6F4660A0A3E1731BA147C6A62750E7FAB8E230EA5ED | first_line="""DrissionPage integration of the production live state machine on local pages."""
+path=F:\X_auto_browse_bot\local_acceptance\test_live_flow.py | bytes=12705 | sha256=A421F5D102A2D6F1D24C1875BB11F814210697C3D47F2196923DD5AB6A748473 | first_line="""Live-flow helpers and cooldown behavior use only synthetic credentials."""
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\js-reverse-analysis.txt | bytes=1976 | sha256=939A601D206057AF2F379714425420A50742F250E9CFB94300723EA8C3800BC3 | first_line=JS-Reverse 与兼容性分析（脱敏）
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\drission-migration.txt | bytes=655 | sha256=5FD4D6282C331F4830D6E67D80A26431D56863164116483A055E20822E846070 | first_line=DrissionPage 迁移说明
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\sanitized-live-result.json | bytes=566 | sha256=B4E589153BE1815C1EA363B75F8BB368B0D7BF0EC22542BC5EF8125332A8435E | first_line={
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\changes.diff | bytes=73841 | sha256=70F42C7A1054502AC93A08C78C3117ED1F449C5CDC0EF512791E492194E0402F | first_line=--- a/live_browser.py
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\rollback.ps1 | bytes=1133 | sha256=57983F9FD0693E41C057988D5AC6F4CC22401143630AD1B33AA6DC97A328CED9 | first_line=param(
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\rollback-verification.txt | bytes=1274 | sha256=5DFD0D10015E4993B58A6E49BC67D9D92C30BF7DD5C1AE7E755C842663D8290D | first_line=rollback_target=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\rollback-verification
+path=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\command-output.txt | bytes=6803 | sha256=B0E5EC5BC0E7473A66C6E8588B5644BE4224B67B06007CFC8BAD3ECC49BB50F7 | first_line=verification commands 2026-12-08
+
+ROLLBACK COMPARISON
+rollback_target=F:\X_auto_browse_bot\local_acceptance\live_flow_evidence\round-login-throttle-analysis\rollback-verification
+live_browser.py byte_identical=True sha256=EFC5CD3EA96AE3A21A6CE2F0BA6E41A95DDDA2E5D3EE25EDA7495CE4E1E47BB5
+persistence.py byte_identical=True sha256=C85CAA1E90B8D66FA901E01E616B79FB848E93141A21F3948FE8EA6A21946D4B
+main.py byte_identical=True sha256=94790576E3AD36A60DEFFF53189A42298CC27DF82EEDD60BDE888C308A3FCC09
+README.md byte_identical=True sha256=AD502840076ED18C8B97F5994AE63C7580C527EBAAAC625AE1B9EFF6FFEA4173
+test_live_browser_integration.py byte_identical=True sha256=48C14A9F3E3945CD194DF7613E373EAE7BCCDED83B9A363048888B1DE7A39EC5
+test_live_flow.py byte_identical=True sha256=AC04B7A25885D19182D3CC9C0F2C30118DC08658AD9D6662437F935DD341B4C7
+browser_executor.py byte_identical=True sha256=A1971276CFB8D95F1905765C3B6EF397E33CF13D3DF7EDB4C00912FF02259E3A
+auth_fixture.py byte_identical=True sha256=43E9C1E255C62275697E80BAF54ECCF87500640F0EBC1DAB89D0B9CBD5D5E683
+page_tasks.py byte_identical=True sha256=C68D0618A36C43AA22573D9513E60FE89016A5896B9321581B2F851BC580DD3E
+requirements.txt byte_identical=True sha256=9D01FAC468454713FE312BCA0E7B7195287FD30514E435CD9B272A4A275FC002
+browser_runtime.py removed=True
+rollback_ok=True
+verification_record_self_readback_before_append | bytes=6892 | first_line=Verification record - 2026-12-08

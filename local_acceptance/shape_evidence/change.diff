@@ -1,0 +1,86 @@
+
+diff --git a/shape_evidence/accounts_config.py.before b/accounts_config.py
+index 01d3791..2356f68 100644
+--- a/shape_evidence/accounts_config.py.before
++++ b/accounts_config.py
+@@ -7,6 +7,11 @@ LOGIN = re.compile(r'(?:@?[A-Za-z0-9_]{1,40}|<X_LOGIN>)')
+ EMAIL = re.compile(r'(?:[^\s<>@:/]+@[^\s<>@:/]+\.[^\s<>@:/]+|<[A-Z][A-Z0-9_]*EMAIL>)')
+ 
+ 
++DELIVERY_HANDLE = re.compile(r'@?[A-Za-z0-9_]{1,15}')
++HEX_LIKE = re.compile(r'[A-Fa-f0-9]{32,}')
++BASE32_LIKE = re.compile(r'[A-Z2-7]{16,128}={0,6}', re.IGNORECASE)
++
++
+ def delivery_issue(row: str, number: int) -> dict:
+     """Classify vendor delimiters only; never return a field or accept a login."""
+     parts = row.split('----')
+@@ -14,6 +19,18 @@ def delivery_issue(row: str, number: int) -> dict:
+     other_pipes = any('|' in part for i, part in enumerate(parts) if i != 3)
+     name = None
+     if not other_pipes:
++        if (len(parts) == 7 and len(fourth) == 1
++                and DELIVERY_HANDLE.fullmatch(parts[0]) and EMAIL.fullmatch(parts[2])
++                and all(part.strip() and part.strip() != '-' for part in parts)
++                and all(HEX_LIKE.fullmatch(part) for part in parts[4:6])
++                and BASE32_LIKE.fullmatch(parts[6])):
++            return {
++                'line': number,
++                'code': 'DELIVERY_LAYOUT_UNCONFIRMED',
++                'outer_fields': 7,
++                'fourth_pipe_fields': 1,
++                'format': 'DELIVERY_7_OBSERVED',
++            }
+         if len(parts) == 9 and len(fourth) == 1:
+             name = 'DELIVERY_9'
+         elif len(parts) == 6 and len(fourth) == 3 and fourth[:2] == ['无密码', ''] and fourth[2]:
+@@ -38,7 +55,7 @@ def audit_accounts(path: Path) -> dict:
+         if not row or row.startswith('#'):
+             continue
+         parts = row.split(':', 3)
+-        if len(parts) != 4 or len(parts[3].split('/')) != 6:
++        if '----' in row or len(parts) != 4 or len(parts[3].split('/')) != 6:
+             issue = delivery_issue(row, number) if '----' in row else {'line': number, 'code': 'FIELD_COUNT'}
+             issues.append(issue)
+             continue
+diff --git a/shape_evidence/test_delivery_format.py.before b/test_delivery_format.py
+index 82dda4b..beb0575 100644
+--- a/shape_evidence/test_delivery_format.py.before
++++ b/test_delivery_format.py
+@@ -36,6 +36,24 @@ class DeliveryFormatTests(unittest.TestCase):
+         for secret in ('private-fixture-pass', 'fixture@example.invalid', 'mail-token', 'seed', 'refresh'):
+             self.assertNotIn(secret, printed)
+ 
++    def test_observed_seven_fields_are_classified_without_guessing_roles(self):
++        fields = ['fixture', 'synthetic-pass', 'fixture@example.invalid',
++                  'synthetic-mail', '12ab' * 10, '34cd' * 16, 'JBSWY3DPEHPK3PXP']
++        malformed = fields.copy()
++        malformed[-1] = 'invalid-seed-shape-0000'
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory, 'fixture.txt')
++            path.write_text('\n'.join(map('----'.join, (fields, malformed))), encoding='utf-8')
++            result = audit_accounts(path)
++        self.assertEqual((result['accepted'], result['rejected']), (0, 2))
++        first, second = result['issues']
++        self.assertEqual(first, {'line': 1, 'code': 'DELIVERY_LAYOUT_UNCONFIRMED',
++                                'outer_fields': 7, 'fourth_pipe_fields': 1,
++                                'format': 'DELIVERY_7_OBSERVED'})
++        self.assertEqual(second['code'], 'DELIVERY_SHAPE_UNKNOWN')
++        for value in fields:
++            self.assertNotIn(value, json.dumps(result))
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/shape_evidence/README.md.before b/README.md
+index 38bb992..f4aac63 100644
+--- a/shape_evidence/README.md.before
++++ b/README.md
+@@ -10,3 +10,7 @@
+ - `powershell -NoProfile -File .\verify.ps1`：重跑并写出 `verification-record.txt`。
+ 
+ 阶段分钟数是策略值；测试不会实际等待 10–30 分钟。临时浏览器档案由程序释放，重启测试在同一个测试目录中重新启动浏览器并打开 SQLite。未实现或验收：真实 X/Outlook 页面绑定与跳转、账号密钥库、真实登录和任务、生产级任务租约与服务常驻、Windows 服务及 Linux systemd 部署、真实站点网络出口。没有将合成界面视作线上验收结果。
++
++### 第三方交付格式检查
++
++`audit` 仅分类 `----` / `|` 交付记录。三个已声明的形状报告 `DELIVERY_SHAPE_ONLY`；与当前七段文件的脱敏结构相符时报告 `DELIVERY_7_OBSERVED` / `DELIVERY_LAYOUT_UNCONFIRMED`。后者不是已确认格式：尤其不能从两个十六进制样式字段判断哪个是哪种令牌。交付记录不会计入可接受的引用配置，不输出原值，不连接真实站点。

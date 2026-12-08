@@ -1,0 +1,33 @@
+# 本地验收程序（不是 X / Outlook 客户端）
+
+`main.py demo` 启动真实 Chrome，用独立临时档案打开 Playwright 本地拦截并填充的合成页面，不请求 X 或微软站点。页面统一标识为 `LOCAL FIXTURE - NOT X OR OUTLOOK`。登录、TOTP、邮箱验证和关注均为合成状态，不读取任何真实密码或令牌。`audit` 可按原方案校验账号文件，输出只含统计、行号和错误码。
+
+前提：Python 3.12、`requirements.txt` 中的 Playwright 和可启动的 Chrome；默认 `chrome` 通道。此目录内运行：
+
+- `python -B main.py demo`：完整合成会话。`--scenario unknown` 返回 3（等待人工核对），`--scenario interrupt` 返回 4（动作待核对）。
+- `python -B main.py audit ../accounts.txt`：结构检查；有拒绝行时返回 2，不把账号交给浏览器。
+- `python -B -m unittest -v test_acceptance`：阶段、脱敏、正常浏览、挑战暂停、浏览器异常、档案恢复和关注核对。
+- `powershell -NoProfile -File .\verify.ps1`：重跑并写出 `verification-record.txt`。
+
+阶段分钟数是策略值；测试不会实际等待 10–30 分钟。临时浏览器档案由程序释放，重启测试在同一个测试目录中重新启动浏览器并打开 SQLite。未实现或验收：真实 X/Outlook 页面绑定与跳转、账号密钥库、真实登录和任务、生产级任务租约与服务常驻、Windows 服务及 Linux systemd 部署、真实站点网络出口。没有将合成界面视作线上验收结果。
+
+### 第三方交付格式检查
+
+`audit` 仅分类 `----` / `|` 交付记录。三个已声明的形状报告 `DELIVERY_SHAPE_ONLY`；与当前七段文件的脱敏结构相符时报告 `DELIVERY_7_OBSERVED` / `DELIVERY_LAYOUT_UNCONFIRMED`。后者不是已确认格式：尤其不能从两个十六进制样式字段判断哪个是哪种令牌。交付记录不会计入可接受的引用配置，不输出原值，不连接真实站点。
+
+### 三连字符交付格式
+
+`<账号>---<密码>---<邮箱>---<AUTH_TOKEN>---<登录令牌>---<二次验证项>` 由 `audit` 单独识别。`DELIVERY_STRUCTURE_VALID_NOT_IMPORTED` 表示六个位置通过结构校验，但明文交付行未导入运行配置。默认审计仍将其计入 `rejected`，退出码为 2。使用 `python -B main.py audit --structure-only ../accounts.txt` 时，结构有效且不重复的六段行计入 `accepted` 并出现在 `delivery_records`；全部通过时退出码为 0。该模式不导入、不提交、不验证任何凭据。报告只含行号、格式、字段数、错误码和验证码外形标签。`BASE32_LIKE` 不是一次性验证码；外形不能证明它是有效 TOTP 密钥。两个令牌位置只按说明命名，不根据外形推断用途、交换或提交。原有冒号格式和四连字符诊断保持不变。
+
+本地登录门禁：合成表单仅向浏览器拦截的测试地址 POST。--scenario invalid-form、login-rejected 和 login-unavailable 分别模拟缺少字段、401 和 503，退出码分别为 5、6、7。失败状态写入 SQLite，不启动浏览。恢复测试使用同一测试目录重新运行；不会自动无限重试。
+
+
+### 真实浏览器入口
+
+`python -B main.py live ../accounts.txt` 使用六段 `---` 账号记录、账号独立持久化档案和系统代理访问 X 正常网页。流程只在页面表单中输入账号、密码和验证信息；遇到账号确认页时按页面文案选择用户名或邮箱。需要 TOTP 时在独立标签页打开 `2fa.fun`，提交第六字段并读取六位验证码。登录成功后保存 SQLite 会话状态，打开首页和探索页并滚动，最终状态为 `AUTOMATIC_BROWSING`。
+
+`python -B main.py live ../accounts.txt --all` 按文件顺序逐账号运行，不并发；每个账号使用独立档案和 SQLite 状态，一个账号失败或处于冷却期时继续下一个。汇总仅输出账号哈希、状态、轨迹和计数，不输出原始账号或凭据。
+
+程序不注入 stealth 指纹、不修改 `navigator`、不拦截或伪造风控请求，也不绕过 CAPTCHA/Arkose/Cloudflare。检测到可见安全验证、Arkose 路由、验证码 iframe、异常活动提示或登录限流时，立即停止该账号并写入冷却状态；使用原生 Chrome/Chromium、独立档案、顺序执行和页面可见等待来降低误报与重复提交，而不是规避检测。
+
+登录限制、密码错误、账号确认失败、2FA 失败和浏览器故障分别保存为稳定错误码。`LOGIN_THROTTLED` 设置一小时冷却；冷却期内重启返回 `LOGIN_COOLDOWN`，不会再次提交凭据。运行结果只含账号哈希、状态和状态轨迹，不输出原始字段。第四、第五字段仅完成格式映射，不注入 Cookie，也不用于后台接口。

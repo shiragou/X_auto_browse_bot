@@ -1,0 +1,23 @@
+登录稳定性跟进（脱敏）
+日期：2026-12-08 Asia/Shanghai
+
+观察：
+- js-reverse 的真实 X 登录页从 /i/flow/login 重定向到 /i/jf/onboarding/web?mode=login。
+- 未提交凭据时页面正常显示 username_or_email，password 初始带 inert；当前页面存在 gt 访客 Cookie。
+- DrissionPage 实测 navigator.webdriver=false，UA 为普通 Chrome 158；这不能证明服务端不会做风险评分。
+- 当前 live-state.sqlite 的批次门禁 retry_at 为 2026-12-08T12:54:39.899905+00:00，执行时刻 2026-12-08T08:02:48Z 尚未到期；再次运行只返回 BATCH_COOLDOWN，不启动浏览器。
+- 上一次真实复测在正确的 jetfuel_staged 顺序、单次账号阶段提交后得到 LOGIN_THROTTLED；因此不是账号密码格式或旧式字段选择器导致的失败。
+
+根因判断：
+- 已确认的客户端根因是旧流程把 Jetfuel 双阶段表单误判为 legacy，并在 password inert 阶段处理错误；该问题已修复。
+- 当前剩余信号发生在凭据提交之后，属于 X 服务端临时登录冷却/风险控制。被观测到的差异包括同一出口短时间处理多个独立新档案、无既有登录会话、自动化输入原先使用单次 Input.insertText、以及页面登录上下文可能尚未完全稳定。静态或被动脚本证据不能把具体服务端分数归因到单一检测项。
+- 未修改 navigator、未注入 Cookie/令牌、未调用 X API、未绕过 Arkose/Cloudflare/CAPTCHA。
+
+本轮变更：
+- 登录字段改为 clear 后逐键 dispatchKeyEvent 输入，保留小间隔，适配事件驱动表单。
+- 登录网络监听改为监听当前标签页后再按 host/path 脱敏过滤，延长排空窗口，避免 Jetfuel 重定向尚未完成时丢失请求记录。
+- LOGIN_THROTTLED 增加 phase-aware 脱敏现场：submit_count、path、Cookie 名称及布尔值、命中的文案，不记录凭据、Cookie 值、令牌、查询参数或请求体。
+- 现有六小时单账号/批次门禁保持不变，冷却期间不再次提交。
+
+未完成：
+- 由于服务器冷却尚未到期，本轮没有再次提交真实凭据；因此“真实 X 登录成功”仍未验证。

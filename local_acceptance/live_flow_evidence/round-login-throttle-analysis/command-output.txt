@@ -1,0 +1,53 @@
+verification commands 2026-12-08
+COMMAND: python -B -m py_compile ...
+EXIT: 0
+COMMAND: python -B main.py audit --structure-only ..\accounts.txt
+{"accepted": 4, "delivery_records": [{"code": "DELIVERY_STRUCTURE_VALID_NOT_IMPORTED", "factor_shape": "BASE32_LIKE", "format": "DELIVERY_6_TRIPLE_DASH", "line": 1, "outer_fields": 6}, {"code": "DELIVERY_STRUCTURE_VALID_NOT_IMPORTED", "factor_shape": "BASE32_LIKE", "format": "DELIVERY_6_TRIPLE_DASH", "line": 2, "outer_fields": 6}, {"code": "DELIVERY_STRUCTURE_VALID_NOT_IMPORTED", "factor_shape": "BASE32_LIKE", "format": "DELIVERY_6_TRIPLE_DASH", "line": 3, "outer_fields": 6}, {"code": "DELIVERY_STRUCTURE_VALID_NOT_IMPORTED", "factor_shape": "BASE32_LIKE", "format": "DELIVERY_6_TRIPLE_DASH", "line": 4, "outer_fields": 6}], "issues": [], "mode": "structure_only", "rejected": 0}
+EXIT: 0
+COMMAND: python -B main.py live ..\accounts.txt --all --inter-account-delay 0
+{"automatic_browsing": 0, "batch_cooldown": 4, "cooldown": 0, "deferred": 0, "failed": 0, "not_due": 0, "results": [{"account_id": "ae760364715b0ff6", "retry_at": "2026-12-08T13:00:54.638253+00:00", "status": "BATCH_COOLDOWN", "trace": ["BATCH_COOLDOWN"]}, {"account_id": "4f8a341bf7fd67db", "retry_at": "2026-12-08T13:00:54.638253+00:00", "status": "BATCH_COOLDOWN", "trace": ["BATCH_COOLDOWN"]}, {"account_id": "e2adabdd3459e944", "retry_at": "2026-12-08T13:00:54.638253+00:00", "status": "BATCH_COOLDOWN", "trace": ["BATCH_COOLDOWN"]}, {"account_id": "efa05266ec998330", "retry_at": "2026-12-08T13:00:54.638253+00:00", "status": "BATCH_COOLDOWN", "trace": ["BATCH_COOLDOWN"]}], "status": "MULTI_ACCOUNT_COMPLETE", "total": 4}
+EXIT: 10
+COMMAND: source scan for Playwright imports
+playwright_matches=0
+COMMAND: redacted secret scan
+secret_leaks=0
+EXIT: 0
+COMMAND: python -B -m unittest -v test_live_browser_integration test_live_flow test_delivery_format test_acceptance
+test_jetfuel_missing_guest_context_stops_before_submission (test_live_browser_integration.LiveBrowserIntegrationTests.test_jetfuel_missing_guest_context_stops_before_submission) ... ok
+test_jetfuel_staged_password_follows_inert_field_transition (test_live_browser_integration.LiveBrowserIntegrationTests.test_jetfuel_staged_password_follows_inert_field_transition) ... ok
+test_jetfuel_submits_credentials_together_once (test_live_browser_integration.LiveBrowserIntegrationTests.test_jetfuel_submits_credentials_together_once) ... ok
+test_login_2fa_and_browse_state_sequence (test_live_browser_integration.LiveBrowserIntegrationTests.test_login_2fa_and_browse_state_sequence) ... ok
+test_login_accepts_direct_password_after_identifier (test_live_browser_integration.LiveBrowserIntegrationTests.test_login_accepts_direct_password_after_identifier) ... ok
+test_run_live_persists_login_and_starts_browsing (test_live_browser_integration.LiveBrowserIntegrationTests.test_run_live_persists_login_and_starts_browsing) ... ok
+test_challenge_and_2fa_parsing (test_live_flow.LiveAccountTests.test_challenge_and_2fa_parsing) ... ok
+test_loader_maps_six_slots_without_leaking_repr (test_live_flow.LiveAccountTests.test_loader_maps_six_slots_without_leaking_repr) ... ok
+test_loader_rejects_malformed_or_duplicate_rows (test_live_flow.LiveAccountTests.test_loader_rejects_malformed_or_duplicate_rows) ... ok
+test_two_factor_provider_is_2fa_fun (test_live_flow.LiveAccountTests.test_two_factor_provider_is_2fa_fun) ... ok
+test_visible_safety_signal_is_detected_without_bypass (test_live_flow.LiveAccountTests.test_visible_safety_signal_is_detected_without_bypass) ... ok
+test_batch_gate_survives_restart_and_prevents_browser_launch (test_live_flow.LivePersistenceTests.test_batch_gate_survives_restart_and_prevents_browser_launch) ... ok
+test_cooldown_stops_before_browser_launch (test_live_flow.LivePersistenceTests.test_cooldown_stops_before_browser_launch) ... ok
+test_login_success_is_persisted_without_marking_browse_complete (test_live_flow.LivePersistenceTests.test_login_success_is_persisted_without_marking_browse_complete) ... ok
+test_multi_account_aggregate_is_sequential_and_redacted (test_live_flow.LivePersistenceTests.test_multi_account_aggregate_is_sequential_and_redacted) ... ok
+test_multi_account_cooldowns_keep_profiles_and_state_isolated (test_live_flow.LivePersistenceTests.test_multi_account_cooldowns_keep_profiles_and_state_isolated) ... ok
+test_session_success_preserves_first_success_and_updates_browse (test_live_flow.LivePersistenceTests.test_session_success_preserves_first_success_and_updates_browse) ... ok
+test_single_account_honors_persisted_batch_gate (test_live_flow.LivePersistenceTests.test_single_account_honors_persisted_batch_gate) ... ok
+test_throttle_opens_batch_gate_and_defers_remaining_accounts (test_live_flow.LivePersistenceTests.test_throttle_opens_batch_gate_and_defers_remaining_accounts) ... ok
+test_weekly_schedule_skips_same_week_after_successful_browse (test_live_flow.LivePersistenceTests.test_weekly_schedule_skips_same_week_after_successful_browse) ... ok
+test_delivery_shapes_are_diagnosed_but_never_accepted (test_delivery_format.DeliveryFormatTests.test_delivery_shapes_are_diagnosed_but_never_accepted) ... ok
+test_observed_seven_fields_are_classified_without_guessing_roles (test_delivery_format.DeliveryFormatTests.test_observed_seven_fields_are_classified_without_guessing_roles) ... ok
+test_structure_only_accepts_valid_delivery_and_rejects_duplicates (test_delivery_format.DeliveryFormatTests.test_structure_only_accepts_valid_delivery_and_rejects_duplicates) ... ok
+test_triple_dash_checks_declared_slots_without_importing (test_delivery_format.DeliveryFormatTests.test_triple_dash_checks_declared_slots_without_importing) ... ok
+test_reports_only_line_and_code (test_acceptance.AccountsTests.test_reports_only_line_and_code) ... ok
+test_browser_launch_error_is_recorded (test_acceptance.BrowserTests.test_browser_launch_error_is_recorded) ... ok
+test_interrupted_follow_reconciles_from_page_after_restart (test_acceptance.BrowserTests.test_interrupted_follow_reconciles_from_page_after_restart) ... ok
+test_login_failures_stop_before_browsing_and_persist_status (test_acceptance.BrowserTests.test_login_failures_stop_before_browsing_and_persist_status) ... ok
+test_login_recovers_when_fixture_service_returns (test_acceptance.BrowserTests.test_login_recovers_when_fixture_service_returns) ... ok
+test_normal_fixture (test_acceptance.BrowserTests.test_normal_fixture) ... ok
+test_unknown_challenge_pauses_before_tasks (test_acceptance.BrowserTests.test_unknown_challenge_pauses_before_tasks) ... ok
+test_phase_boundaries_and_week (test_acceptance.ScheduleTests.test_phase_boundaries_and_week) ... ok
+
+----------------------------------------------------------------------
+Ran 32 tests in 128.468s
+
+OK
+EXIT: 0

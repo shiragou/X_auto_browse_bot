@@ -1,0 +1,1 @@
+fixture_account:<X_PASSWORD_REF>:fixture@example.invalid:<MAIL_PASSWORD_REF>/<TOTP_SEED_REF>/-/-/-/-

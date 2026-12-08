@@ -1,0 +1,133 @@
+--- live_browser.py.before-round(reconstructed)
++++ live_browser.py.after-round
+@@ -38,6 +38,7 @@
+ BATCH_COOLDOWN_STATES = ('LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE')
+ BATCH_STOP_STATES = BATCH_COOLDOWN_STATES + ('LOGIN_COOLDOWN',)
+ LOGIN_COOLDOWN = timedelta(hours=6)
++LOGIN_INPUT_INTERVAL = .035
+ 
+ 
+ class LiveFlowError(RuntimeError):
+@@ -89,10 +90,14 @@
+ 
+ def visible_page_text(page) -> str:
+     try:
+-        body = page.ele('css:body', timeout=.5)
+-        return body.text.casefold() if body else ''
++        text = page.run_js("return document.body ? document.body.innerText : ''")
++        return (text or '').casefold()
+     except BrowserError:
+-        return ''
++        try:
++            body = page.ele('css:body', timeout=.5)
++            return body.text.casefold() if body else ''
++        except BrowserError:
++            return ''
+ 
+ 
+ def visible_elements(page, selector: str):
+@@ -132,13 +137,16 @@
+ 
+ def attach_login_network_diagnostics(page, diagnostics: dict) -> None:
+     diagnostics.setdefault('network', [])
+-    page.listen.start(targets=('onboarding', '/i/jf/', '/1.1/flow/'))
++    # DrissionPage's target filter is response-oriented.  The Jetfuel
++    # redirect may still be pending when the form becomes usable, so listen
++    # to the tab and filter the small, redacted record while draining.
++    page.listen.start()
+ 
+ 
+ def drain_login_network_diagnostics(page, diagnostics: dict) -> None:
+     events = diagnostics.setdefault('network', [])
+     try:
+-        packets = page.listen.steps(timeout=.01, gap=1)
++        packets = page.listen.steps(timeout=2, gap=1)
+         for item in packets:
+             for packet in item if isinstance(item, (list, tuple)) else (item,):
+                 parsed = urlsplit(packet.url)
+@@ -146,8 +154,9 @@
+                     continue
+                 if len(events) >= 40:
+                     return
++                response = getattr(packet, 'response', None)
+                 events.append({'method': packet.method,
+-                               'status': packet.response.status,
++                               'status': getattr(response, 'status', None),
+                                'host': parsed.hostname, 'path': parsed.path})
+     except BrowserError:
+         return
+@@ -169,7 +178,26 @@
+             or not field.states.is_enabled):
+         raise LiveFlowError('LOGIN_FORM_INVALID')
+     page.actions.move_to(field, duration=.1).click()
+-    field.input(value, clear=True)
++    # Element.input() uses Input.insertText for a whole string.  The live
++    # Jetfuel form is event-driven, so emit ordinary key events instead.
++    field.clear()
++    page.actions.type(value, interval=LOGIN_INPUT_INTERVAL)
++
++
++def throttle_observation(page, diagnostics: dict) -> dict:
++    text = visible_page_text(page)
++    marker = next((item for item in LOGIN_LIMIT_MARKERS
++                   if item.casefold() in text), None)
++    snapshot = cookie_snapshot(page)
++    return {
++        'phase': 'after_submit' if diagnostics.get('submit_count', 0) else 'before_submit',
++        'submit_count': diagnostics.get('submit_count', 0),
++        'path': snapshot['path'],
++        'cookie_names': snapshot['cookie_names'],
++        'has_guest_token': snapshot['has_guest_token'],
++        'has_authenticated_cookie': snapshot['has_authenticated_cookie'],
++        'marker': marker,
++    }
+ 
+ 
+ def click_continue(page) -> None:
+@@ -544,6 +572,9 @@
+         except LiveFlowError as error:
+             if page:
+                 drain_login_network_diagnostics(page, diagnostics)
++                if error.code == 'LOGIN_THROTTLED':
++                    diagnostics['limit_observation'] = throttle_observation(
++                        page, diagnostics)
+             retry_at = None
+             if error.code in COOLDOWN_STATES:
+                 retry_at = datetime.now(timezone.utc) + LOGIN_COOLDOWN
+--- test_live_flow.py.before-round(reconstructed)
++++ test_live_flow.py.after-round
+@@ -10,7 +10,8 @@
+ from accounts_config import AccountFileError, load_delivery_accounts
+ from browser_runtime import close_browser, launch_browser
+ from live_browser import (TWO_FACTOR_ROOT, challenge_value, extract_2fa_code,
+-                          run_live, run_live_all, safety_signal)
++                          run_live, run_live_all, safety_signal,
++                          throttle_observation)
+ from persistence import gate_state, save_gate, save_session, session_state, state_db
+ 
+ warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
+@@ -65,6 +66,24 @@
+                 self.assertEqual(safety_signal(page), 'LOGIN_SAFETY_CHALLENGE')
+             finally:
+                 close_browser(browser)
++
++    def test_throttle_observation_is_phase_aware_and_redacted(self):
++        class Page:
++            url = 'https://x.com/i/jf/onboarding/web?mode=login'
++
++            def run_js(self, _script):
++                return '临时限制你的登录'
++
++            def cookies(self, all_domains=False):
++                return [{'name': 'gt'}, {'name': 'guest_id'},
++                        {'name': 'auth_token'}]
++
++        observation = throttle_observation(Page(), {'submit_count': 1})
++        self.assertEqual(observation['phase'], 'after_submit')
++        self.assertEqual(observation['submit_count'], 1)
++        self.assertEqual(observation['marker'], '临时限制你的登录')
++        self.assertEqual(observation['path'], '/i/jf/onboarding/web')
++        self.assertNotIn('临时限制你的登录' + 'secret', str(observation))
+ 
+ 
+ class LivePersistenceTests(unittest.TestCase):

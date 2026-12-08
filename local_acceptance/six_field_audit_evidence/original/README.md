@@ -1,0 +1,22 @@
+# 本地验收程序（不是 X / Outlook 客户端）
+
+`main.py demo` 启动真实 Chrome，用独立临时档案打开 Playwright 本地拦截并填充的合成页面，不请求 X 或微软站点。页面统一标识为 `LOCAL FIXTURE - NOT X OR OUTLOOK`。登录、TOTP、邮箱验证和关注均为合成状态，不读取任何真实密码或令牌。`audit` 可按原方案校验账号文件，输出只含统计、行号和错误码。
+
+前提：Python 3.12、`requirements.txt` 中的 Playwright 和可启动的 Chrome；默认 `chrome` 通道。此目录内运行：
+
+- `python -B main.py demo`：完整合成会话。`--scenario unknown` 返回 3（等待人工核对），`--scenario interrupt` 返回 4（动作待核对）。
+- `python -B main.py audit ../accounts.txt`：结构检查；有拒绝行时返回 2，不把账号交给浏览器。
+- `python -B -m unittest -v test_acceptance`：阶段、脱敏、正常浏览、挑战暂停、浏览器异常、档案恢复和关注核对。
+- `powershell -NoProfile -File .\verify.ps1`：重跑并写出 `verification-record.txt`。
+
+阶段分钟数是策略值；测试不会实际等待 10–30 分钟。临时浏览器档案由程序释放，重启测试在同一个测试目录中重新启动浏览器并打开 SQLite。未实现或验收：真实 X/Outlook 页面绑定与跳转、账号密钥库、真实登录和任务、生产级任务租约与服务常驻、Windows 服务及 Linux systemd 部署、真实站点网络出口。没有将合成界面视作线上验收结果。
+
+### 第三方交付格式检查
+
+`audit` 仅分类 `----` / `|` 交付记录。三个已声明的形状报告 `DELIVERY_SHAPE_ONLY`；与当前七段文件的脱敏结构相符时报告 `DELIVERY_7_OBSERVED` / `DELIVERY_LAYOUT_UNCONFIRMED`。后者不是已确认格式：尤其不能从两个十六进制样式字段判断哪个是哪种令牌。交付记录不会计入可接受的引用配置，不输出原值，不连接真实站点。
+
+### 三连字符交付格式
+
+`<账号>---<密码>---<邮箱>---<AUTH_TOKEN>---<登录令牌>---<二次验证项>` 由 `audit` 单独识别。`DELIVERY_STRUCTURE_VALID_NOT_IMPORTED` 表示六个位置通过结构校验，但明文交付行未导入运行配置，故仍计入 `rejected`，退出码为 2。报告只含行号、格式、字段数、错误码和验证码外形标签。`BASE32_LIKE` 不是一次性验证码；外形不能证明它是有效 TOTP 密钥。两个令牌位置只按说明命名，不根据外形推断用途、交换或提交。原有冒号格式和四连字符诊断保持不变。
+
+本地登录门禁：合成表单仅向浏览器拦截的测试地址 POST。--scenario invalid-form、login-rejected 和 login-unavailable 分别模拟缺少字段、401 和 503，退出码分别为 5、6、7。失败状态写入 SQLite，不启动浏览。恢复测试使用同一测试目录重新运行；不会自动无限重试。
