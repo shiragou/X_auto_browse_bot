@@ -1,0 +1,42 @@
+# Local credentials and account inputs
+accounts.txt
+new_accounts.txt
+old_accounts.txt
+*.env
+.env*
+
+# Python/editor/runtime noise
+__pycache__/
+*.py[cod]
+.idea/
+
+# Browser profiles, sessions, caches and local databases
+live_profiles/
+local_acceptance/live-runtime/
+local_acceptance/live-runtime-*/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Local probes and acceptance run outputs
+goal-live-*/
+dom-probe-*/
+probe-*/
+local_acceptance/tmp*/
+local_acceptance/totp-check-*/
+local_acceptance/*_evidence/
+local_acceptance/round-goal-*.txt
+local_acceptance/probe-*.txt
+local_acceptance/profile-*-diagnostic.txt
+live_diagnostic.json
+live_login_result.json
+verification-record*.txt
+
+# Logs, backups and temporary evidence
+*.log
+*.tmp
+*.pma
+*.bak
+*.before
+*.restored
