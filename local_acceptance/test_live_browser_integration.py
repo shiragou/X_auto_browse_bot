@@ -6,6 +6,7 @@ import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from accounts_config import load_delivery_accounts
 from browser_runtime import close_browser, launch_browser
@@ -17,7 +18,7 @@ warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
 ROW = ('Fixture---synthetic-password---fixture@example.invalid---'
        'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
 
-X_HTML = '''<!doctype html><html><body><main id="app"></main><script>
+LEGACY_HTML = '''<!doctype html><html><body><main id="app"></main><script>
 const app=document.getElementById('app');
 function form(name,type='text',prompt=''){
  app.innerHTML=`<form>${prompt}<input name="${name}" type="${type}"><button type="submit">Continue</button></form>`;
@@ -32,6 +33,10 @@ function next(name){
 }
 form('username');
 </script></body></html>'''
+
+LANDING_HTML = '''<!doctype html><html><body>
+<main><a data-testid="loginButton" href="/__TARGET__">Log in</a></main>
+</body></html>'''
 
 TWO_FACTOR_HTML = '''<!doctype html><html><body>
 <form id="form_secret"><textarea id="SECRET2FA"></textarea><button type="submit">获取验证码</button></form>
@@ -59,19 +64,36 @@ document.cookie='gt=fixture-guest;path=/';
 document.getElementById('continue').onclick=()=>{const password=document.querySelector('[name="password"]');if(password.hasAttribute('inert')){password.removeAttribute('inert');return}app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}};
 </script></body></html>'''
 
+JETFUEL_RERENDER_HTML = '''<!doctype html><html><body><main id="app"><form>
+<input name="username_or_email"><input name="password" type="password">
+<div id="continue"><p>Continue</p></div></form></main><script>
+setTimeout(()=>document.cookie='gt=fixture-guest;path=/',150);
+let attempts=0;
+document.getElementById('continue').onclick=()=>{app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();attempts++;if(attempts===1){app.innerHTML='<form>Invalid verification code<input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}}else app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}};
+</script></body></html>'''
+
 
 class LiveFixtureHandler(BaseHTTPRequestHandler):
+    requests = []
+
     def do_GET(self):
-        if self.path.startswith('/2fa'):
+        parsed = urlsplit(self.path)
+        type(self).requests.append(parsed.path)
+        if parsed.path == '/':
+            target = parse_qs(parsed.query).get('target', ['legacy'])[0]
+            body = LANDING_HTML.replace('__TARGET__', target)
+        elif parsed.path.startswith('/2fa'):
             body = TWO_FACTOR_HTML
         elif self.path.startswith('/direct'):
             body = DIRECT_PASSWORD_HTML
         elif self.path.startswith('/jetfuel-staged'):
             body = JETFUEL_STAGED_HTML
-        elif self.path.startswith('/jetfuel'):
+        elif parsed.path.startswith('/jetfuel-rerender'):
+            body = JETFUEL_RERENDER_HTML
+        elif parsed.path.startswith('/jetfuel'):
             body = JETFUEL_HTML
         else:
-            body = X_HTML
+            body = LEGACY_HTML
         encoded = body.encode('utf-8')
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -87,6 +109,7 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(('127.0.0.1', 0), LiveFixtureHandler)
+        LiveFixtureHandler.requests.clear()
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -110,7 +133,7 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
         trace = []
         browser = launch_browser(root / 'profile', headless=True)
         try:
-            with patch('live_browser.LOGIN_ROOT', self.url(path)), \
+            with patch('live_browser.X_ROOT', self.url('?target=' + path)), \
                  patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')):
                 result = login(browser.latest_tab, browser, account, trace.append,
                                diagnostics)
@@ -119,13 +142,14 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             close_browser(browser)
 
     def test_login_2fa_and_browse_state_sequence(self):
+        LiveFixtureHandler.requests.clear()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _, account = self.account(root)
             trace = []
             browser = launch_browser(root / 'profile', headless=True)
             try:
-                with patch('live_browser.LOGIN_ROOT', self.url()), \
+                with patch('live_browser.X_ROOT', self.url('?target=legacy')), \
                      patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')):
                     self.assertEqual(login(browser.latest_tab, browser, account,
                                            trace.append), 'READY')
@@ -137,13 +161,14 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             'TWO_FACTOR_REQUEST', 'TWO_FACTOR_CODE_ACQUIRED', 'LOGIN_CONFIRMED',
             'BROWSE_STARTED', 'BROWSE_EXPLORE', 'AUTOMATIC_BROWSING',
         ])
+        self.assertEqual(LiveFixtureHandler.requests[0], '/')
 
     def test_run_live_persists_login_and_starts_browsing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             account_file, account = self.account(root)
             work = root / 'work'
-            with patch('live_browser.LOGIN_ROOT', self.url()), \
+            with patch('live_browser.X_ROOT', self.url('?target=legacy')), \
                  patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
                  patch('live_browser.configured_proxy', return_value=None):
                 result = run_live(account_file, work, browse_cycles=1, headless=True)
@@ -191,7 +216,7 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             try:
                 missing = {'cookie_names': [], 'has_guest_token': False,
                            'has_authenticated_cookie': False, 'path': '/'}
-                with patch('live_browser.LOGIN_ROOT', self.url('jetfuel')), \
+                with patch('live_browser.X_ROOT', self.url('?target=jetfuel')), \
                      patch('live_browser.wait_for_guest_context', return_value=missing):
                     with self.assertRaisesRegex(LiveFlowError,
                                                 'LOGIN_STAGE_TIMEOUT'):
@@ -214,6 +239,15 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             'LOGIN_IDENTIFIER', 'LOGIN_PASSWORD', 'TWO_FACTOR_REQUEST',
             'TWO_FACTOR_CODE_ACQUIRED', 'LOGIN_CONFIRMED',
         ])
+
+    def test_jetfuel_retry_reacquires_rerendered_two_factor_field(self):
+        diagnostics = {}
+        with tempfile.TemporaryDirectory() as directory:
+            result, trace = self.run_login('jetfuel-rerender', Path(directory),
+                                           diagnostics)
+        self.assertEqual(result, 'READY')
+        self.assertIn('TWO_FACTOR_RETRY', trace)
+        self.assertEqual(trace[-1], 'LOGIN_CONFIRMED')
 
 
 if __name__ == '__main__':

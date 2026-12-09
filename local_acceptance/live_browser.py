@@ -17,9 +17,24 @@ from persistence import (clear_gate, gate_state, save_gate, save_session,
 from scheduler import account_day, phase, weekly_due
 
 X_ROOT = 'https://x.com/'
-LOGIN_ROOT = 'https://x.com/i/flow/login'
 TWO_FACTOR_ROOT = 'https://2fa.fun/'
+LOGIN_ENTRY_SELECTORS = (
+    'a[data-testid="loginButton"]',
+    'button[data-testid="loginButton"]',
+    'a[href*="/i/jf/onboarding/web"][href*="mode=login"]',
+    'a[href="/i/flow/login"]',
+)
+LOGIN_ENTRY_LABELS = ('log in', 'login', '登录', '登录 x')
+HOME_SELECTORS = (
+    'a[data-testid="AppTabBar_Home_Link"]',
+    'a[aria-label="Home"]',
+    'a[href="/home"]',
+)
 LOGIN_LIMIT_MARKERS = ('临时限制你的登录', 'temporarily limited your login')
+ACCESS_DENIED_MARKERS = (
+    'http error 403', '您未获授权', '访问 x.com 的请求遭到拒绝',
+    'access denied', 'request denied',
+)
 PASSWORD_ERROR_MARKERS = ('密码错误', '密码不正确', 'incorrect password', 'wrong password')
 SAFETY_CHALLENGE_MARKERS = (
     'verify you are human', 'checking your browser', '验证你是人类',
@@ -39,6 +54,13 @@ BATCH_COOLDOWN_STATES = ('LOGIN_THROTTLED', 'LOGIN_SAFETY_CHALLENGE')
 BATCH_STOP_STATES = BATCH_COOLDOWN_STATES + ('LOGIN_COOLDOWN',)
 LOGIN_COOLDOWN = timedelta(hours=6)
 LOGIN_INPUT_INTERVAL = .035
+TWO_FACTOR_MIN_REMAINING_SECONDS = 8
+TWO_FACTOR_ATTEMPTS = 2
+TWO_FACTOR_ERROR_MARKERS = (
+    '验证码无效', '验证码不正确', '代码不正确',
+    'invalid verification code', 'incorrect verification code',
+    'wrong verification code', 'invalid code', 'incorrect code',
+)
 
 
 class LiveFlowError(RuntimeError):
@@ -81,11 +103,19 @@ def windows_proxy() -> str | None:
         configured = values.get('https') or values.get('http') or next(iter(values.values()))
     if configured.startswith(('http://', 'https://', 'socks5://')):
         return configured
-    return 'socks5://' + configured
+    # Windows Internet Settings stores a proxy host:port as an HTTP proxy
+    # unless a scheme is explicitly supplied.  Do not guess SOCKS here.
+    return 'http://' + configured
 
 
 def configured_proxy(override: str | None) -> str | None:
-    return override or windows_proxy() or os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY')
+    if override is not None:
+        return override or None
+    # System/environment proxy use is explicit so a stale local SOCKS setting
+    # cannot silently change the browser's access environment.
+    if os.environ.get('X_AUTO_USE_SYSTEM_PROXY', '').casefold() not in ('1', 'true', 'yes'):
+        return None
+    return windows_proxy() or os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY')
 
 
 def visible_page_text(page) -> str:
@@ -111,6 +141,13 @@ def has_login_limit(page, text: str | None = None) -> bool:
     return any(marker.casefold() in text for marker in LOGIN_LIMIT_MARKERS)
 
 
+def access_denied_signal(page, text: str | None = None) -> str | None:
+    text = visible_page_text(page) if text is None else text
+    if any(marker.casefold() in text for marker in ACCESS_DENIED_MARKERS):
+        return 'LOGIN_ACCESS_DENIED'
+    return None
+
+
 def safety_signal(page) -> str | None:
     """Return a visible safety signal; never suppress or alter the signal."""
     text = visible_page_text(page)
@@ -125,7 +162,23 @@ def safety_signal(page) -> str | None:
 
 
 def is_authenticated(page) -> bool:
-    return bool(visible_elements(page, 'a[data-testid="AppTabBar_Home_Link"]'))
+    if page_path(page.url) == '/home':
+        # The Jetfuel completion response can navigate to /home before the
+        # React navigation tree is painted.  The authenticated cookie plus the
+        # protected home route is a stable intermediate success signal.
+        if cookie_snapshot(page)['has_authenticated_cookie']:
+            return True
+    if visible_elements(page, 'a[data-testid="AppTabBar_Home_Link"]'):
+        return True
+    if page_path(page.url) != '/home':
+        return False
+    if access_denied_signal(page):
+        return False
+    return bool(
+        visible_elements(page, 'a[aria-label="Home"]')
+        or visible_elements(page, 'a[href="/home"]')
+        or 'home / x' in (page.title or '').casefold()
+    )
 
 
 def cookie_snapshot(page) -> dict:
@@ -133,6 +186,24 @@ def cookie_snapshot(page) -> dict:
     return {'cookie_names': names, 'has_guest_token': 'gt' in names,
             'has_authenticated_cookie': 'auth_token' in names,
             'path': page_path(page.url)}
+
+
+def wait_for_authenticated_page(page, timeout: int = 45_000) -> bool:
+    deadline = time.monotonic() + timeout / 1000
+    refreshed = False
+    while time.monotonic() < deadline:
+        if is_authenticated(page):
+            return True
+        denied = access_denied_signal(page)
+        if denied:
+            raise LiveFlowError(denied)
+        snapshot = cookie_snapshot(page)
+        if snapshot['has_authenticated_cookie'] and not refreshed:
+            refreshed = True
+            if snapshot['path'] != '/home':
+                page.get(X_ROOT, timeout=45)
+        time.sleep(.25)
+    return is_authenticated(page)
 
 
 def attach_login_network_diagnostics(page, diagnostics: dict) -> None:
@@ -201,28 +272,82 @@ def throttle_observation(page, diagnostics: dict) -> dict:
 
 
 def click_continue(page) -> None:
-    for label in ('继续', 'Continue', '下一步', 'Next'):
-        xpath = ('xpath://*[self::button or self::div or self::p]'
-                 f'[normalize-space(.)="{label}"]')
-        for candidate in page.eles(xpath, timeout=.1):
-            if candidate.states.is_displayed and candidate.states.has_rect:
-                page.actions.move_to(candidate, duration=.1).click()
-                return
+    labels = {'继续', 'continue', '下一步', 'next'}
+    for selector in ('css:button', 'css:[role="button"]', 'css:div', 'css:p'):
+        candidates = []
+        for candidate in page.eles(selector, timeout=.1):
+            if not (candidate.states.is_displayed and candidate.states.has_rect):
+                continue
+            text = (candidate.text or candidate.attr('aria-label') or '')
+            normalized = ''.join(text.split()).casefold()
+            if normalized in labels:
+                candidates.append(candidate)
+        for candidate in reversed(candidates):
+            page.actions.move_to(candidate, duration=.1).click()
+            return
     raise LiveFlowError('LOGIN_FORM_INVALID')
 
 
+def click_login_entry(page) -> None:
+    """Enter the login flow only by clicking the control rendered on x.com."""
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        # A local fixture or the current X landing surface may render the
+        # identifier form inline; no click is needed in that case.
+        if visible_elements(page, 'input[name="username"]') or visible_elements(
+                page, 'input[name="username_or_email"]'):
+            return
+        for selector in LOGIN_ENTRY_SELECTORS:
+            for candidate in visible_elements(page, selector):
+                page.actions.move_to(candidate, duration=.1).click()
+                return
+        for candidate in page.eles('css:a,button', timeout=.1):
+            if not (candidate.states.is_displayed and candidate.states.has_rect):
+                continue
+            label = (candidate.text or '').strip().casefold()
+            if label in LOGIN_ENTRY_LABELS:
+                page.actions.move_to(candidate, duration=.1).click()
+                return
+        time.sleep(.25)
+    raise LiveFlowError('LOGIN_ENTRY_NOT_FOUND')
+
+
 def type_and_submit(page, field, value: str) -> None:
-    type_field(page, field, value)
-    form = field.ele('xpath:ancestor::form[1]', timeout=.1)
-    if not form:
-        raise LiveFlowError('LOGIN_FORM_INVALID')
-    buttons = [button for button in form.eles('css:button[type="submit"]', timeout=.1)
-               if button.states.is_displayed and button.states.has_rect
-               and button.states.is_enabled]
-    if len(buttons) == 1:
-        page.actions.move_to(buttons[0], duration=.1).click()
-        return
-    click_continue(page)
+    field_name = field.attr('name')
+    selector = (f'input[name="{field_name}"]:visible'
+                if field_name else None)
+    last_error = None
+    for attempt in range(3):
+        if selector:
+            current = visible_elements(page, selector)
+            if current:
+                field = current[0]
+        try:
+            type_field(page, field, value)
+            form = field.ele('xpath:ancestor::form[1]', timeout=.1)
+            if not form:
+                raise LiveFlowError('LOGIN_FORM_INVALID')
+            buttons = [button for button in form.eles(
+                'css:button[type="submit"]', timeout=.1)
+                       if button.states.is_displayed and button.states.has_rect
+                       and button.states.is_enabled]
+            if len(buttons) == 1:
+                page.actions.move_to(buttons[0], duration=.1).click()
+                return
+            click_continue(page)
+            return
+        except LiveFlowError as error:
+            if error.code != 'LOGIN_FORM_INVALID' or attempt == 2:
+                raise
+            last_error = error
+        except BrowserError as error:
+            if attempt == 2:
+                raise
+            last_error = error
+        time.sleep(.2)
+    if last_error:
+        raise last_error
+    raise LiveFlowError('LOGIN_FORM_INVALID')
 
 
 def wait_for_any(page, selectors: tuple[str, ...], timeout: int = 20_000):
@@ -236,6 +361,9 @@ def wait_for_any(page, selectors: tuple[str, ...], timeout: int = 20_000):
             if elements:
                 return selector, elements[0]
         text = visible_page_text(page)
+        denied = access_denied_signal(page, text)
+        if denied:
+            raise LiveFlowError(denied)
         if has_login_limit(page, text):
             raise LiveFlowError('LOGIN_THROTTLED')
         time.sleep(.25)
@@ -252,14 +380,21 @@ def acquire_2fa_code(browser, seed: str) -> str:
         button = wait_for_any(page, ('#form_secret button[type="submit"]',),
                               timeout=15_000)[1]
         page.actions.move_to(button, duration=.1).click()
-        output = wait_for_any(page, ('input[placeholder="验证码"]',),
-                              timeout=15_000)[1]
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            try:
-                return extract_2fa_code(output.property('value') or '')
-            except LiveFlowError:
-                time.sleep(.25)
+            outputs = visible_elements(page, 'input[placeholder="验证码"]')
+            if outputs:
+                try:
+                    code = extract_2fa_code(outputs[0].property('value') or '')
+                    remaining = otp_remaining_seconds(page)
+                    if (remaining is None
+                            or remaining >= TWO_FACTOR_MIN_REMAINING_SECONDS):
+                        return code
+                    time.sleep(max(.5, min(remaining + .5, 3)))
+                    continue
+                except LiveFlowError:
+                    pass
+            time.sleep(.25)
         raise LiveFlowError('TWO_FACTOR_CODE_TIMEOUT')
     finally:
         page.close()
@@ -278,21 +413,73 @@ def is_factor_prompt(prompt: str) -> bool:
     ))
 
 
+def two_factor_error(page) -> bool:
+    text = visible_page_text(page)
+    return any(marker in text for marker in TWO_FACTOR_ERROR_MARKERS)
+
+
+def otp_remaining_seconds(page) -> int | None:
+    timers = visible_elements(page, '.time2fa')
+    if not timers:
+        return None
+    match = re.search(r'\d+', timers[0].text or '')
+    return int(match.group()) if match else None
+
+
+def wait_for_two_factor_result(page, timeout: int = 45_000) -> None:
+    deadline = time.monotonic() + timeout / 1000
+    refreshed = False
+    while time.monotonic() < deadline:
+        if is_authenticated(page):
+            return
+        denied = access_denied_signal(page)
+        if denied:
+            raise LiveFlowError(denied)
+        snapshot = cookie_snapshot(page)
+        if snapshot['has_authenticated_cookie'] and not refreshed:
+            refreshed = True
+            if snapshot['path'] != '/home':
+                page.get(X_ROOT, timeout=45)
+            continue
+        signal = safety_signal(page)
+        if signal:
+            raise LiveFlowError(signal)
+        if has_login_limit(page):
+            raise LiveFlowError('LOGIN_THROTTLED')
+        if two_factor_error(page):
+            raise LiveFlowError('TWO_FACTOR_REJECTED')
+        time.sleep(.25)
+    raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
+
+
 def finish_two_factor(page, browser, account: DeliveryAccount, record,
                       factor) -> str:
-    record('TWO_FACTOR_REQUEST')
-    code = acquire_2fa_code(browser, account.factor)
-    record('TWO_FACTOR_CODE_ACQUIRED')
-    type_and_submit(page, factor, code)
-    try:
-        wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
-                     timeout=25_000)
-    except LiveFlowError as error:
-        if error.code == 'LOGIN_STAGE_TIMEOUT':
-            raise LiveFlowError('TWO_FACTOR_REJECTED') from error
-        raise
-    record('LOGIN_CONFIRMED')
-    return 'READY'
+    for attempt in range(TWO_FACTOR_ATTEMPTS):
+        record('TWO_FACTOR_REQUEST' if attempt == 0 else 'TWO_FACTOR_RETRY')
+        if attempt:
+            # X may replace the OTP input after a rejected/expired code.
+            # Never reuse the detached element from the previous render.
+            _, factor = wait_for_any(page, (
+                'input[autocomplete="one-time-code"]:visible',
+                'input[name*="code"]:visible',
+                'input[name="challenge_response"]:visible',
+            ), timeout=10_000)
+        code = acquire_2fa_code(browser, account.factor)
+        record('TWO_FACTOR_CODE_ACQUIRED')
+        type_and_submit(page, factor, code)
+        try:
+            wait_for_two_factor_result(page)
+        except LiveFlowError as error:
+            if (attempt + 1 < TWO_FACTOR_ATTEMPTS
+                    and error.code in ('LOGIN_STAGE_TIMEOUT',
+                                       'TWO_FACTOR_REJECTED')):
+                continue
+            if error.code == 'LOGIN_STAGE_TIMEOUT':
+                raise LiveFlowError('TWO_FACTOR_REJECTED') from error
+            raise
+        record('LOGIN_CONFIRMED')
+        return 'READY'
+    raise LiveFlowError('TWO_FACTOR_REJECTED')
 
 
 def login(page, browser, account: DeliveryAccount, record,
@@ -300,26 +487,41 @@ def login(page, browser, account: DeliveryAccount, record,
     diagnostics = diagnostics if diagnostics is not None else {}
     diagnostics['submit_count'] = 0
     attach_login_network_diagnostics(page, diagnostics)
-    if not page.get(LOGIN_ROOT, timeout=45):
+    if not page.get(X_ROOT, timeout=45):
+        denied = access_denied_signal(page)
+        if denied:
+            raise LiveFlowError(denied)
         raise LiveFlowError('LOGIN_STAGE_TIMEOUT')
     time.sleep(1.5)
+    diagnostics['entry_navigation'] = 'x_root_then_click'
     diagnostics['entry'] = cookie_snapshot(page)
     if is_authenticated(page):
         diagnostics['flow'] = 'restored'
         record('LOGIN_SESSION_RESTORED')
         return 'READY'
+    if (diagnostics['entry']['has_authenticated_cookie']
+            and wait_for_authenticated_page(page)):
+        diagnostics['flow'] = 'restored'
+        diagnostics['post_login'] = cookie_snapshot(page)
+        record('LOGIN_SESSION_RESTORED')
+        return 'READY'
     text = visible_page_text(page)
+    denied = access_denied_signal(page, text)
+    if denied:
+        raise LiveFlowError(denied)
     if has_login_limit(page, text):
         raise LiveFlowError('LOGIN_THROTTLED')
     signal = safety_signal(page)
     if signal:
         raise LiveFlowError(signal)
 
-    wait_for_any(page, (
+    click_login_entry(page)
+
+    selector, current = wait_for_any(page, (
         'input[name="username_or_email"]:visible',
         'input[name="username"]:visible',
         'input[name="password"]:not([inert]):visible',
-        'a[data-testid="AppTabBar_Home_Link"]',
+        *HOME_SELECTORS,
     ))
     jetfuel_user = visible_elements(page, 'input[name="username_or_email"]')
     jetfuel_password = visible_elements(page, 'input[name="password"]')
@@ -345,7 +547,7 @@ def login(page, browser, account: DeliveryAccount, record,
             selector, current = wait_for_any(page, (
                 'input[name="password"]:not([inert]):visible',
                 'input[name="challenge_response"]:visible',
-                'a[data-testid="AppTabBar_Home_Link"]',
+                *HOME_SELECTORS,
             ), timeout=30_000)
             if is_authenticated(page):
                 diagnostics['post_login'] = cookie_snapshot(page)
@@ -374,57 +576,72 @@ def login(page, browser, account: DeliveryAccount, record,
             'input[autocomplete="one-time-code"]:visible',
             'input[name*="code"]:visible',
             'input[name="challenge_response"]:visible',
-            'a[data-testid="AppTabBar_Home_Link"]',
+            *HOME_SELECTORS,
         ), timeout=30_000)
     else:
         diagnostics['flow'] = 'legacy'
         landing = visible_elements(page, 'input[name="username"]')
-        identity = landing[0] if landing else jetfuel_user[0]
-        record('LOGIN_IDENTIFIER')
-        type_and_submit(page, identity, account.login)
-        diagnostics['submit_count'] += 1
-        selector, current = wait_for_any(page, (
-            'input[name="username_or_email"]:visible',
-            'input[name="challenge_response"]:visible',
-            'input[name="password"]:not([inert]):visible',
-            'a[data-testid="AppTabBar_Home_Link"]',
-        ))
-        if is_authenticated(page):
-            diagnostics['post_login'] = cookie_snapshot(page)
-            record('LOGIN_CONFIRMED')
-            return 'READY'
-        if selector.startswith('input[name="username_or_email"]'):
-            type_and_submit(page, current, account.login)
+        if not landing and selector.startswith('input[name="username"]'):
+            landing = [current]
+        if landing:
+            record('LOGIN_IDENTIFIER')
+            type_and_submit(page, landing[0], account.login)
             diagnostics['submit_count'] += 1
             selector, current = wait_for_any(page, (
+                'input[name="username_or_email"]:visible',
                 'input[name="challenge_response"]:visible',
                 'input[name="password"]:not([inert]):visible',
-                'a[data-testid="AppTabBar_Home_Link"]',
+                *HOME_SELECTORS,
             ))
             if is_authenticated(page):
                 diagnostics['post_login'] = cookie_snapshot(page)
                 record('LOGIN_CONFIRMED')
                 return 'READY'
-        if selector.startswith('input[name="challenge_response"]'):
-            record('LOGIN_KNOWLEDGE_CHECK')
-            type_and_submit(page, current,
-                            challenge_value(field_prompt(page, current), account))
+            if selector.startswith('input[name="username_or_email"]'):
+                type_and_submit(page, current, account.login)
+                diagnostics['submit_count'] += 1
+                selector, current = wait_for_any(page, (
+                    'input[name="challenge_response"]:visible',
+                    'input[name="password"]:not([inert]):visible',
+                *HOME_SELECTORS,
+                ))
+                if is_authenticated(page):
+                    diagnostics['post_login'] = cookie_snapshot(page)
+                    record('LOGIN_CONFIRMED')
+                    return 'READY'
+            if selector.startswith('input[name="challenge_response"]'):
+                record('LOGIN_KNOWLEDGE_CHECK')
+                type_and_submit(page, current,
+                                challenge_value(field_prompt(page, current), account))
+                diagnostics['submit_count'] += 1
+                _, current = wait_for_any(page, (
+                    'input[name="password"]:not([inert]):visible',
+                    'input[name="challenge_response"]:visible',
+                ))
+                if current.attr('name') == 'challenge_response':
+                    raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
+            record('LOGIN_PASSWORD')
+            type_and_submit(page, current, account.password)
             diagnostics['submit_count'] += 1
-            _, current = wait_for_any(page, (
-                'input[name="password"]:not([inert]):visible',
+            selector, current = wait_for_any(page, (
+                'input[autocomplete="one-time-code"]:visible',
+                'input[name*="code"]:visible',
                 'input[name="challenge_response"]:visible',
-            ))
-            if current.attr('name') == 'challenge_response':
-                raise LiveFlowError('LOGIN_KNOWLEDGE_CHECK_REJECTED')
-        record('LOGIN_PASSWORD')
-        type_and_submit(page, current, account.password)
-        diagnostics['submit_count'] += 1
-        selector, current = wait_for_any(page, (
-            'input[autocomplete="one-time-code"]:visible',
-            'input[name*="code"]:visible',
-            'input[name="challenge_response"]:visible',
-            'a[data-testid="AppTabBar_Home_Link"]',
-        ), timeout=30_000)
+                *HOME_SELECTORS,
+            ), timeout=30_000)
+        elif selector.startswith('input[name="password"]'):
+            diagnostics['flow'] = 'legacy_direct_password'
+            record('LOGIN_PASSWORD')
+            type_and_submit(page, current, account.password)
+            diagnostics['submit_count'] += 1
+            selector, current = wait_for_any(page, (
+                'input[autocomplete="one-time-code"]:visible',
+                'input[name*="code"]:visible',
+                'input[name="challenge_response"]:visible',
+                *HOME_SELECTORS,
+            ), timeout=30_000)
+        else:
+            raise LiveFlowError('LOGIN_FORM_INVALID')
 
     body = visible_page_text(page)
     if any(marker in body for marker in PASSWORD_ERROR_MARKERS):
@@ -442,7 +659,7 @@ def login(page, browser, account: DeliveryAccount, record,
             selector, current = wait_for_any(page, (
                 'input[autocomplete="one-time-code"]:visible',
                 'input[name*="code"]:visible',
-                'a[data-testid="AppTabBar_Home_Link"]',
+                *HOME_SELECTORS,
             ), timeout=30_000)
             if is_authenticated(page):
                 diagnostics['post_login'] = cookie_snapshot(page)
@@ -455,7 +672,7 @@ def login(page, browser, account: DeliveryAccount, record,
 
 
 def browse(page, record, cycles: int) -> None:
-    home = wait_for_any(page, ('a[data-testid="AppTabBar_Home_Link"]',),
+    home = wait_for_any(page, HOME_SELECTORS,
                         timeout=20_000)[1]
     page.actions.move_to(home, duration=.1).click()
     time.sleep(2)

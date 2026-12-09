@@ -96,7 +96,8 @@ def main(argv=None):
                     'LOGIN_THROTTLED': 11, 'LOGIN_PASSWORD_REJECTED': 12,
                     'LOGIN_KNOWLEDGE_CHECK_REJECTED': 13,
                     'TWO_FACTOR_REJECTED': 14, 'LOGIN_SAFETY_CHALLENGE': 16,
-                    'BROWSER_ERROR': 15, 'LOGIN_FORM_INVALID': 18,
+                    'LOGIN_ACCESS_DENIED': 15, 'BROWSER_ERROR': 15,
+                    'LOGIN_FORM_INVALID': 18, 'LOGIN_ENTRY_NOT_FOUND': 18,
                     'BROWSE_NOT_DUE': 19, 'BROWSE_ERROR': 17,
                 }.get(report['status'], 1)
     except AccountFileError as error:
