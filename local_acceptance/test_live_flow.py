@@ -8,10 +8,11 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from accounts_config import AccountFileError, load_delivery_accounts
+from browser_executor import visible as fixture_visible
 from browser_runtime import close_browser, launch_browser
 from live_browser import (TWO_FACTOR_ROOT, challenge_value, extract_2fa_code,
                           run_live, run_live_all, safety_signal,
-                          throttle_observation)
+                          throttle_observation, visible_elements)
 from persistence import gate_state, save_gate, save_session, session_state, state_db
 
 warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
@@ -19,6 +20,47 @@ warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
 
 ROW = ('Fixture---synthetic-password---fixture@example.invalid---'
        'auth-marker---login-marker---JBSWY3DPEHPK3PXP')
+
+
+class _FrameLikeStates:
+    is_displayed = True
+
+
+class _ElementLikeStates:
+    is_displayed = True
+    has_rect = True
+
+
+class _FakeElement:
+    def __init__(self, states):
+        self.states = states
+
+
+class _FakePage:
+    def __init__(self, elements):
+        self.elements = elements
+
+    def eles(self, selector, timeout=None):
+        return self.elements
+
+
+class LiveStateCompatibilityTests(unittest.TestCase):
+    def test_visible_elements_skips_frame_states_without_has_rect(self):
+        frame = _FakeElement(_FrameLikeStates())
+        element = _FakeElement(_ElementLikeStates())
+        page = _FakePage([frame, element])
+        self.assertEqual(visible_elements(page, 'button'), [element])
+
+    def test_fixture_visible_skips_frame_states_without_has_rect(self):
+        frame = _FakeElement(_FrameLikeStates())
+        element = _FakeElement(_ElementLikeStates())
+        page = _FakePage([frame, element])
+        self.assertIs(fixture_visible(page, 'button'), element)
+
+    def test_only_frame_states_are_treated_as_not_visible(self):
+        page = _FakePage([_FakeElement(_FrameLikeStates())])
+        self.assertEqual(visible_elements(page, 'button'), [])
+        self.assertIsNone(fixture_visible(page, 'button'))
 
 
 class LiveAccountTests(unittest.TestCase):

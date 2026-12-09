@@ -130,10 +130,22 @@ def visible_page_text(page) -> str:
             return ''
 
 
+def _is_visible_element(element) -> bool:
+    states = element.states
+    return bool(getattr(states, 'is_displayed', False)
+                and getattr(states, 'has_rect', False))
+
+
+def _is_usable_element(element) -> bool:
+    states = element.states
+    return bool(_is_visible_element(element)
+                and getattr(states, 'is_enabled', False))
+
+
 def visible_elements(page, selector: str):
     selector = selector.replace(':visible', '')
     return [element for element in page.eles(f'css:{selector}', timeout=.1)
-            if element.states.is_displayed and element.states.has_rect]
+            if _is_visible_element(element)]
 
 
 def has_login_limit(page, text: str | None = None) -> bool:
@@ -245,8 +257,7 @@ def wait_for_guest_context(page, timeout: int = 15_000) -> dict:
 def type_field(page, field, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise LiveFlowError('LOGIN_FORM_INVALID')
-    if (not field.states.is_displayed or not field.states.has_rect
-            or not field.states.is_enabled):
+    if not _is_usable_element(field):
         raise LiveFlowError('LOGIN_FORM_INVALID')
     page.actions.move_to(field, duration=.1).click()
     # Element.input() uses Input.insertText for a whole string.  The live
@@ -276,7 +287,7 @@ def click_continue(page) -> None:
     for selector in ('css:button', 'css:[role="button"]', 'css:div', 'css:p'):
         candidates = []
         for candidate in page.eles(selector, timeout=.1):
-            if not (candidate.states.is_displayed and candidate.states.has_rect):
+            if not _is_visible_element(candidate):
                 continue
             text = (candidate.text or candidate.attr('aria-label') or '')
             normalized = ''.join(text.split()).casefold()
@@ -302,7 +313,7 @@ def click_login_entry(page) -> None:
                 page.actions.move_to(candidate, duration=.1).click()
                 return
         for candidate in page.eles('css:a,button', timeout=.1):
-            if not (candidate.states.is_displayed and candidate.states.has_rect):
+            if not _is_visible_element(candidate):
                 continue
             label = (candidate.text or '').strip().casefold()
             if label in LOGIN_ENTRY_LABELS:
@@ -329,8 +340,7 @@ def type_and_submit(page, field, value: str) -> None:
                 raise LiveFlowError('LOGIN_FORM_INVALID')
             buttons = [button for button in form.eles(
                 'css:button[type="submit"]', timeout=.1)
-                       if button.states.is_displayed and button.states.has_rect
-                       and button.states.is_enabled]
+                       if _is_usable_element(button)]
             if len(buttons) == 1:
                 page.actions.move_to(buttons[0], duration=.1).click()
                 return

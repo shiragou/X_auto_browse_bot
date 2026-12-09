@@ -100,9 +100,15 @@ def open_fixture(work: Path, scenario: str, channel: str):
         lock.close()
 
 
+def _is_visible_element(element) -> bool:
+    states = element.states
+    return bool(getattr(states, 'is_displayed', False)
+                and getattr(states, 'has_rect', False))
+
+
 def visible(page, selector: str):
     for element in page.eles(f'css:{selector}', timeout=.1):
-        if element.states.is_displayed and element.states.has_rect:
+        if _is_visible_element(element):
             return element
     return None
 
