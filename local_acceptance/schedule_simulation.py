@@ -1,22 +1,16 @@
 """Deterministic, no-wait verification of the 15-day account schedule."""
 from __future__ import annotations
 
-import hashlib
 from datetime import date, timedelta
 from pathlib import Path
 
 from accounts_config import DeliveryAccount, load_delivery_accounts_partial
-from scheduler import phase
+from scheduler import phase, target_seconds
 
 
-def _byte(account_id: str, day: int, slot: str, offset: int = 0) -> int:
-    seed = hashlib.sha256(f'{account_id}:{day}:{slot}'.encode()).digest()
-    return seed[offset % len(seed)]
-
-
-def _duration(account_id: str, day: int, slot: str, minutes: tuple[int, int]) -> int:
-    low, high = minutes
-    return low + _byte(account_id, day, slot, 2) % (high - low + 1)
+def _duration_seconds(account_id: str, day: int, slot: str) -> int:
+    plan = phase(day, account_id=account_id)
+    return target_seconds(plan, account_id, day, slot)
 
 
 def simulate_account(account: DeliveryAccount, start: date,
@@ -30,12 +24,14 @@ def simulate_account(account: DeliveryAccount, start: date,
             ('morning', 'afternoon') if day <= 14 else ('daily',))
         for slot in slots:
             plan = phase(day, account_id=account.account_id)
-            duration = _duration(account.account_id, day, slot, plan.minutes)
+            exact_duration = _duration_seconds(account.account_id, day, slot)
+            duration = exact_duration // 60
             searches = plan.searches
             follows = int(plan.follow)
             sessions.append({
                 'date': current.isoformat(), 'day': day, 'slot': slot,
                 'duration_minutes': duration,
+                'duration_seconds': exact_duration,
                 'duration_range': list(plan.minutes),
                 'sections_browsed': 2 if plan.sections else 1,
                 'searches': searches, 'follows': follows,

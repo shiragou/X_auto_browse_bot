@@ -25,6 +25,16 @@ def state_db(path: Path):
             slot TEXT NOT NULL,
             completed_at TEXT NOT NULL,
             PRIMARY KEY (account_key, calendar_date, slot))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS browse_session (
+            id INTEGER PRIMARY KEY,
+            account_key TEXT NOT NULL,
+            calendar_date TEXT NOT NULL,
+            slot TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            elapsed_seconds REAL NOT NULL,
+            target_seconds INTEGER NOT NULL,
+            status TEXT NOT NULL)''')
         columns = {row[1] for row in db.execute('PRAGMA table_info(session)')}
         if 'last_login' not in columns:
             db.execute('ALTER TABLE session ADD COLUMN last_login TEXT')
@@ -134,3 +144,16 @@ def mark_browse_slot(db: sqlite3.Connection, account_key: str,
                       (account_key, calendar_date, slot, completed_at)
                       VALUES (?, ?, ?, ?)''',
                    (account_key, calendar_date, slot, now))
+
+
+def save_browse_session(db: sqlite3.Connection, account_key: str,
+                        calendar_date: str, slot: str, started_at: str,
+                        ended_at: str, elapsed_seconds: float,
+                        target_seconds: int, status: str) -> None:
+    with db:
+        db.execute('''INSERT INTO browse_session
+                      (account_key, calendar_date, slot, started_at, ended_at,
+                       elapsed_seconds, target_seconds, status)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                   (account_key, calendar_date, slot, started_at, ended_at,
+                    elapsed_seconds, target_seconds, status))

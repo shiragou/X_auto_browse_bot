@@ -16,9 +16,11 @@ from accounts_config import (AccountFileError, DeliveryAccount,
                              load_delivery_accounts_partial)
 from browser_runtime import close_browser, launch_browser
 from persistence import (browse_slot_completed, clear_gate, gate_state,
-                         mark_browse_slot, save_gate, save_session,
+                         mark_browse_slot, save_browse_session, save_gate,
+                         save_session,
                          session_state, state_db, transition)
 from scheduler import account_day, phase, slot_for
+from scheduler import target_seconds as scheduled_target_seconds
 
 X_ROOT = 'https://x.com/'
 TWO_FACTOR_ROOT = 'https://2fa.fun/'
@@ -705,23 +707,28 @@ def login(page, browser, account: DeliveryAccount, record,
     return result
 
 
-def browse(page, record, cycles: int, plan=None, account=None) -> None:
+def browse(page, record, cycles: int, plan=None, account=None,
+           target_seconds: int | None = None, clock=None) -> dict:
+    clock = clock or time
+    started = clock.monotonic()
+    deadline = (started + target_seconds
+                if target_seconds is not None else None)
     home = wait_for_any(page, HOME_SELECTORS,
                         timeout=20_000)[1]
     page.actions.move_to(home, duration=.1).click()
-    time.sleep(2)
+    clock.sleep(2)
     record('BROWSE_STARTED')
     for _ in range(cycles):
         page.actions.scroll(delta_y=550)
-        time.sleep(.7)
+        clock.sleep(.7)
     explore = visible_elements(page, 'a[data-testid="AppTabBar_Explore_Link"]')
     if explore:
         page.actions.move_to(explore[0], duration=.1).click()
-        time.sleep(2)
+        clock.sleep(2)
         record('BROWSE_EXPLORE')
         for _ in range(cycles):
             page.actions.scroll(delta_y=500)
-            time.sleep(.7)
+            clock.sleep(.7)
     if plan and plan.searches:
         for index in range(plan.searches):
             fields = visible_elements(page, 'input[data-testid="SearchBox_Search_Input"], '
@@ -742,7 +749,17 @@ def browse(page, record, cycles: int, plan=None, account=None) -> None:
                 raise RuntimeError('FOLLOW_CONTROL_NOT_FOUND')
             controls[0].click()
             record('FOLLOW')
+    if deadline is not None:
+        while True:
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                break
+            page.actions.scroll(delta_y=420)
+            clock.sleep(min(15, remaining))
+    elapsed = max(0.0, clock.monotonic() - started)
     record('AUTOMATIC_BROWSING')
+    return {'started_monotonic': started, 'elapsed_seconds': elapsed,
+            'target_seconds': target_seconds}
 
 
 def plan_payload(day: int, plan) -> dict:
@@ -791,7 +808,8 @@ def scheduled_plan(previous: dict | None, account_id: str | None = None,
 
 def run_live(account_file: Path, work: Path, account_index: int = 0,
              channel: str = 'chrome', proxy: str | None = None,
-             browse_cycles: int = 2, headless: bool = False) -> dict:
+             browse_cycles: int = 2, headless: bool = False,
+             browse_seconds: int | None = None) -> dict:
     accounts = load_delivery_accounts(account_file)
     if account_index < 0 or account_index >= len(accounts):
         raise AccountFileError([{'line': 0, 'code': 'ACCOUNT_INDEX_OUT_OF_RANGE'}])
@@ -840,7 +858,29 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
             page = browser.latest_tab
             record('BROWSER_START')
             login(page, browser, account, record, diagnostics)
-            browse(page, record, max(1, browse_cycles), plan, account)
+            target = (browse_seconds if browse_seconds is not None else
+                      scheduled_target_seconds(plan, account.account_id, day, slot))
+            if target < 0:
+                raise ValueError('INVALID_BROWSE_SECONDS')
+            browse_started_at = datetime.now(timezone.utc).isoformat()
+            browse_result = browse(page, record, max(1, browse_cycles), plan,
+                                   account, target,
+                                   clock=time)
+            browse_ended_at = datetime.now(timezone.utc).isoformat()
+            save_browse_session(db, account.account_id, today, slot,
+                                browse_started_at, browse_ended_at,
+                                browse_result['elapsed_seconds'], target,
+                                'COMPLETED' if browse_result['elapsed_seconds'] >= target
+                                else 'TOO_SHORT')
+            if browse_result['elapsed_seconds'] < target:
+                save_session(db, account.account_id, 'BROWSE_TOO_SHORT',
+                             str(profile), error_code='BROWSE_TOO_SHORT')
+                trace.append('BROWSE_TOO_SHORT')
+                return {'status': 'BROWSE_TOO_SHORT',
+                        'account_id': account.account_id, 'trace': trace,
+                        'plan': plan_payload(day, plan),
+                        'elapsed_seconds': browse_result['elapsed_seconds'],
+                        'target_seconds': target}
             drain_login_network_diagnostics(page, diagnostics)
             mark_browse_slot(db, account.account_id, today, slot)
             save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
@@ -849,7 +889,9 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
                     'account_id': account.account_id, 'trace': trace,
                     'path': page_path(page.url),
                     'diagnostics': diagnostics,
-                    'plan': plan_payload(day, plan)}
+                    'plan': plan_payload(day, plan),
+                    'elapsed_seconds': browse_result['elapsed_seconds'],
+                    'target_seconds': target}
         except LiveFlowError as error:
             if page:
                 drain_login_network_diagnostics(page, diagnostics)
@@ -887,7 +929,8 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
 
 def run_live_all(account_file: Path, work: Path, channel: str = 'chrome',
                  proxy: str | None = None, browse_cycles: int = 2,
-                 inter_account_delay: int = 30) -> dict:
+                 inter_account_delay: int = 30,
+                 browse_seconds: int | None = None) -> dict:
     accounts, account_issues = load_delivery_accounts_partial(account_file)
     if not accounts and account_issues:
         return multi_account_result([
@@ -917,8 +960,12 @@ def run_live_all(account_file: Path, work: Path, channel: str = 'chrome',
 
     for account_index, account in enumerate(accounts):
         try:
-            result = run_live(account_file, work, account_index, channel, proxy,
-                              browse_cycles)
+            if browse_seconds is None:
+                result = run_live(account_file, work, account_index, channel,
+                                  proxy, browse_cycles)
+            else:
+                result = run_live(account_file, work, account_index, channel,
+                                  proxy, browse_cycles, False, browse_seconds)
         except sqlite3.Error as error:
             result = {'status': 'LOCAL_STATE_ERROR',
                       'account_id': account.account_id,

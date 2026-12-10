@@ -221,7 +221,8 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             with patch('live_browser.X_ROOT', self.url('?target=legacy')), \
                  patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
                  patch('live_browser.configured_proxy', return_value=None):
-                result = run_live(account_file, work, browse_cycles=1, headless=True)
+                result = run_live(account_file, work, browse_cycles=1, headless=True,
+                                  browse_seconds=0)
             with state_db(work / 'live-state.sqlite') as db:
                 state = session_state(db, account.account_id)
         self.assertEqual(result['status'], 'AUTOMATIC_BROWSING')
@@ -242,7 +243,8 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
             with patch('live_browser.X_ROOT', self.url('?target=callback-login')), \
                  patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
                  patch('live_browser.configured_proxy', return_value=None):
-                result = run_live(account_file, work, browse_cycles=1, headless=True)
+                result = run_live(account_file, work, browse_cycles=1, headless=True,
+                                  browse_seconds=0)
             with state_db(work / 'live-state.sqlite') as db:
                 state = session_state(db, account.account_id)
         self.assertEqual(result['status'], 'AUTOMATIC_BROWSING')

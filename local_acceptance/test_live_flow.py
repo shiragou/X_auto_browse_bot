@@ -12,10 +12,10 @@ from accounts_config import (AccountFileError, load_delivery_accounts,
 from browser_executor import visible as fixture_visible
 from browser_runtime import close_browser, launch_browser
 from live_browser import (TWO_FACTOR_ROOT, challenge_value, extract_2fa_code,
-                          run_live, run_live_all, safety_signal,
+                          browse, run_live, run_live_all, safety_signal,
                           throttle_observation, visible_elements)
-from persistence import (gate_state, mark_browse_slot, save_gate, save_session,
-                         session_state, state_db)
+from persistence import (gate_state, mark_browse_slot, save_browse_session,
+                         save_gate, save_session, session_state, state_db)
 from scheduler import slot_for
 
 warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
@@ -47,7 +47,63 @@ class _FakePage:
         return self.elements
 
 
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _Actions:
+    def __init__(self):
+        self.scrolls = 0
+
+    def move_to(self, element, duration=.1):
+        return self
+
+    def click(self):
+        return self
+
+    def scroll(self, delta_y):
+        self.scrolls += 1
+
+
+class _BrowsePage:
+    def __init__(self):
+        self.actions = _Actions()
+
+
 class LiveStateCompatibilityTests(unittest.TestCase):
+    def test_browse_honors_target_seconds_with_injected_clock(self):
+        page = _BrowsePage()
+        clock = _Clock()
+        trace = []
+        plan = type('Plan', (), {'searches': 0, 'follow': False})()
+        with patch('live_browser.wait_for_any', return_value=('home', object())), \
+             patch('live_browser.visible_elements', return_value=[]):
+            result = browse(page, trace.append, 1, plan=plan,
+                            target_seconds=20, clock=clock)
+        self.assertEqual(result['target_seconds'], 20)
+        self.assertGreaterEqual(result['elapsed_seconds'], 20)
+        self.assertEqual(result['elapsed_seconds'], 20)
+        self.assertEqual(trace[-1], 'AUTOMATIC_BROWSING')
+        self.assertGreaterEqual(page.actions.scrolls, 2)
+
+    def test_browse_control_failure_does_not_emit_success(self):
+        page = _BrowsePage()
+        trace = []
+        plan = type('Plan', (), {'searches': 1, 'follow': False})()
+        with patch('live_browser.wait_for_any', return_value=('home', object())), \
+             patch('live_browser.visible_elements', return_value=[]), \
+             self.assertRaisesRegex(RuntimeError, 'SEARCH_CONTROL_NOT_FOUND'):
+            browse(page, trace.append, 1, plan=plan, target_seconds=20,
+                   clock=_Clock())
+        self.assertNotIn('AUTOMATIC_BROWSING', trace)
+
     def test_visible_elements_skips_frame_states_without_has_rect(self):
         frame = _FakeElement(_FrameLikeStates())
         element = _FakeElement(_ElementLikeStates())
@@ -140,6 +196,17 @@ class LiveAccountTests(unittest.TestCase):
 
 
 class LivePersistenceTests(unittest.TestCase):
+    def test_browse_session_audit_persists_elapsed_and_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory, 'state.sqlite')
+            with state_db(database) as db:
+                save_browse_session(db, 'fixture', '2026-12-10', 'evening',
+                                    'start', 'end', 600.5, 600, 'COMPLETED')
+                row = db.execute(
+                    'SELECT elapsed_seconds, target_seconds, status '
+                    'FROM browse_session').fetchone()
+        self.assertEqual(row, (600.5, 600, 'COMPLETED'))
+
     def test_batch_reports_invalid_rows_without_starting_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

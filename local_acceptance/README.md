@@ -7,10 +7,12 @@
 - `python -B main.py demo`：完整合成会话。`--scenario unknown` 返回 3（等待人工核对），`--scenario interrupt` 返回 4（动作待核对）。
 - `python -B main.py audit ../accounts.txt`：结构检查；有拒绝行时返回 2，不把账号交给浏览器。
 - `python -B main.py simulate ../accounts.txt --start-date 2026-12-10 --days 15`：使用文件中的每个有效账号生成15天、无等待的行为验证；输出仅含账号哈希、日期、时段、动作计数和策略分钟范围。
+- `python -B main.py live ../accounts.txt`：真实浏览会话按阶段目标持续浏览；day 1–7、day 15+ 为 10–15 分钟，day 8–14 为 5–10 分钟。每次完成会在 SQLite 的 `browse_session` 表记录目标秒数、实际秒数和状态，只有达到目标才登记 `browse_slot`。
+- `python -B main.py live ../accounts.txt --browse-seconds 20`：仅用于本地短时验收，覆盖阶段目标；省略该参数时始终使用策略目标。
 - `python -B -m unittest -v test_acceptance`：阶段、脱敏、正常浏览、挑战暂停、浏览器异常、档案恢复和关注核对。
 - `powershell -NoProfile -File .\verify.ps1`：重跑并写出 `verification-record.txt`。
 
-阶段分钟数是策略值；测试不会实际等待 10–30 分钟。临时浏览器档案由程序释放，重启测试在同一个测试目录中重新启动浏览器并打开 SQLite。未实现或验收：真实 X/Outlook 页面绑定与跳转、账号密钥库、真实登录和任务、生产级任务租约与服务常驻、Windows 服务及 Linux systemd 部署、真实站点网络出口。没有将合成界面视作线上验收结果。
+阶段分钟数同时是实际浏览的计时契约；正常 `live` 会话会持续到目标秒数，测试通过注入时钟或 `--browse-seconds` 避免等待真实分钟。临时浏览器档案由程序释放，重启测试在同一个测试目录中重新启动浏览器并打开 SQLite。未实现或验收：真实 X/Outlook 页面绑定与跳转、账号密钥库、真实登录和任务、生产级任务租约与服务常驻、Windows 服务及 Linux systemd 部署、真实站点网络出口。没有将合成界面视作线上验收结果。
 
 ### 第三方交付格式检查
 

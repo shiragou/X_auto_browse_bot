@@ -29,6 +29,15 @@ def phase(day: int, search_branch: bool = True, account_id: str | None = None) -
                 follow=bool(seed[1] % 2))
 
 
+def target_seconds(plan: Plan, account_id: str | None, day: int,
+                   slot: str = 'daily') -> int:
+    """Sample one deterministic target from the plan's minute contract."""
+    seed = hashlib.sha256(
+        f'{account_id or "fixture"}:{day}:{slot}'.encode()).digest()
+    low, high = plan.minutes
+    return low * 60 + int.from_bytes(seed[:2], 'big') % ((high - low) * 60 + 1)
+
+
 def account_day(first_success: date, today: date) -> int:
     return max(1, (today - first_success).days + 1)
 

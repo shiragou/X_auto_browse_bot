@@ -67,6 +67,8 @@ def main(argv=None):
     live.add_argument('--channel', choices=('chrome', 'chromium'), default='chrome')
     live.add_argument('--proxy')
     live.add_argument('--browse-cycles', type=int, default=2)
+    live.add_argument('--browse-seconds', type=int,
+                      help='test override; omit to use the phase target')
     live.add_argument('--inter-account-delay', type=int, default=30)
     simulation = commands.add_parser('simulate')
     simulation.add_argument('account_file', type=Path)
@@ -92,14 +94,16 @@ def main(argv=None):
             if args.all:
                 report = run_live_all(args.account_file, args.work_dir,
                                       args.channel, args.proxy, args.browse_cycles,
-                                      args.inter_account_delay)
+                                      args.inter_account_delay,
+                                      args.browse_seconds)
                 code = (20 if report['failed'] else
                         2 if report.get('account_invalid') else
                         10 if report['cooldown'] or report['batch_cooldown'] else
                         19 if report['not_due'] else 0)
             else:
                 report = run_live(args.account_file, args.work_dir, args.account_index,
-                                  args.channel, args.proxy, args.browse_cycles)
+                                  args.channel, args.proxy, args.browse_cycles,
+                                  browse_seconds=args.browse_seconds)
                 code = {
                     'AUTOMATIC_BROWSING': 0, 'LOGIN_COOLDOWN': 10,
                     'BATCH_COOLDOWN': 10,
@@ -109,6 +113,7 @@ def main(argv=None):
                     'LOGIN_ACCESS_DENIED': 15, 'BROWSER_ERROR': 15,
                     'LOGIN_FORM_INVALID': 18, 'LOGIN_ENTRY_NOT_FOUND': 18,
                     'BROWSE_NOT_DUE': 19, 'BROWSE_ERROR': 17,
+                    'BROWSE_TOO_SHORT': 17,
                 }.get(report['status'], 1)
     except AccountFileError as error:
         report = {'status': 'ACCOUNT_FILE_INVALID', 'issues': error.issues}
