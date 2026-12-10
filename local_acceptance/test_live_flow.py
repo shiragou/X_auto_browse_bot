@@ -7,13 +7,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import call, patch
 
-from accounts_config import AccountFileError, load_delivery_accounts
+from accounts_config import (AccountFileError, load_delivery_accounts,
+                             load_delivery_accounts_partial)
 from browser_executor import visible as fixture_visible
 from browser_runtime import close_browser, launch_browser
 from live_browser import (TWO_FACTOR_ROOT, challenge_value, extract_2fa_code,
                           run_live, run_live_all, safety_signal,
                           throttle_observation, visible_elements)
-from persistence import gate_state, save_gate, save_session, session_state, state_db
+from persistence import (gate_state, mark_browse_slot, save_gate, save_session,
+                         session_state, state_db)
+from scheduler import slot_for
 
 warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
 
@@ -64,6 +67,14 @@ class LiveStateCompatibilityTests(unittest.TestCase):
 
 
 class LiveAccountTests(unittest.TestCase):
+    def test_partial_loader_keeps_valid_accounts_and_reports_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'accounts.txt')
+            path.write_text(ROW + '\nmalformed-row\n', encoding='utf-8')
+            accounts, issues = load_delivery_accounts_partial(path)
+        self.assertEqual([account.login for account in accounts], ['Fixture'])
+        self.assertEqual(issues[0]['code'], 'DELIVERY_FIELD_COUNT')
+
     def test_two_factor_provider_is_2fa_fun(self):
         self.assertEqual(TWO_FACTOR_ROOT, 'https://2fa.fun/')
 
@@ -129,6 +140,17 @@ class LiveAccountTests(unittest.TestCase):
 
 
 class LivePersistenceTests(unittest.TestCase):
+    def test_batch_reports_invalid_rows_without_starting_browser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            accounts = root / 'accounts.txt'
+            accounts.write_text('malformed-row\n', encoding='utf-8')
+            result = run_live_all(accounts, root / 'work', inter_account_delay=0)
+        self.assertEqual(result['status'], 'MULTI_ACCOUNT_COMPLETE')
+        self.assertEqual(result['account_invalid'], 1)
+        self.assertEqual(result['failed'], 0)
+        self.assertEqual(result['results'][0]['error_code'], 'DELIVERY_FIELD_COUNT')
+
     def test_session_success_preserves_first_success_and_updates_browse(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory, 'state.sqlite')
@@ -152,7 +174,7 @@ class LivePersistenceTests(unittest.TestCase):
         self.assertIsNotNone(state['last_login'])
         self.assertIsNone(state['last_browse'])
 
-    def test_weekly_schedule_skips_same_week_after_successful_browse(self):
+    def test_daily_schedule_skips_completed_slot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             accounts = root / 'accounts.txt'
@@ -164,6 +186,11 @@ class LivePersistenceTests(unittest.TestCase):
                 save_session(db, account.account_id, 'AUTOMATIC_BROWSING',
                              str(work / 'profiles' / account.account_id),
                              login_success=True, browse_success=True)
+                from datetime import datetime
+                from live_browser import CLIENT_TZ
+                mark_browse_slot(db, account.account_id,
+                                 datetime.now(CLIENT_TZ).date().isoformat(),
+                                 slot_for(1, datetime.now(CLIENT_TZ).hour))
             result = run_live(accounts, work)
         self.assertEqual(result['status'], 'BROWSE_NOT_DUE')
         self.assertEqual(result['trace'], ['BROWSE_NOT_DUE'])

@@ -19,6 +19,12 @@ def state_db(path: Path):
             key TEXT PRIMARY KEY, state TEXT NOT NULL, profile_path TEXT NOT NULL,
             updated_at TEXT NOT NULL, last_error TEXT, retry_at TEXT,
             first_success TEXT, last_login TEXT, last_browse TEXT)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS browse_slot (
+            account_key TEXT NOT NULL,
+            calendar_date TEXT NOT NULL,
+            slot TEXT NOT NULL,
+            completed_at TEXT NOT NULL,
+            PRIMARY KEY (account_key, calendar_date, slot))''')
         columns = {row[1] for row in db.execute('PRAGMA table_info(session)')}
         if 'last_login' not in columns:
             db.execute('ALTER TABLE session ADD COLUMN last_login TEXT')
@@ -110,3 +116,21 @@ def gate_state(db: sqlite3.Connection, key: str) -> dict | None:
 def clear_gate(db: sqlite3.Connection, key: str) -> None:
     with db:
         db.execute('DELETE FROM gate WHERE key=?', (key,))
+
+
+def browse_slot_completed(db: sqlite3.Connection, account_key: str,
+                          calendar_date: str, slot: str) -> bool:
+    row = db.execute('''SELECT 1 FROM browse_slot
+                        WHERE account_key=? AND calendar_date=? AND slot=?''',
+                     (account_key, calendar_date, slot)).fetchone()
+    return row is not None
+
+
+def mark_browse_slot(db: sqlite3.Connection, account_key: str,
+                     calendar_date: str, slot: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with db:
+        db.execute('''INSERT OR IGNORE INTO browse_slot
+                      (account_key, calendar_date, slot, completed_at)
+                      VALUES (?, ?, ?, ?)''',
+                   (account_key, calendar_date, slot, now))

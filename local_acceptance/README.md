@@ -6,6 +6,7 @@
 
 - `python -B main.py demo`：完整合成会话。`--scenario unknown` 返回 3（等待人工核对），`--scenario interrupt` 返回 4（动作待核对）。
 - `python -B main.py audit ../accounts.txt`：结构检查；有拒绝行时返回 2，不把账号交给浏览器。
+- `python -B main.py simulate ../accounts.txt --start-date 2026-12-10 --days 15`：使用文件中的每个有效账号生成15天、无等待的行为验证；输出仅含账号哈希、日期、时段、动作计数和策略分钟范围。
 - `python -B -m unittest -v test_acceptance`：阶段、脱敏、正常浏览、挑战暂停、浏览器异常、档案恢复和关注核对。
 - `powershell -NoProfile -File .\verify.ps1`：重跑并写出 `verification-record.txt`。
 
@@ -24,7 +25,7 @@
 
 ### 真实浏览器入口
 
-`python -B main.py live ../accounts.txt` 使用六段 `---` 账号记录、账号独立持久化档案和系统代理访问 X 正常网页。流程只在页面表单中输入账号、密码和验证信息；遇到账号确认页时按页面文案选择用户名或邮箱。需要 TOTP 时在独立标签页打开 `2fa.fun`，提交第六字段并读取六位验证码。登录成功后保存 SQLite 会话状态，打开首页和探索页并滚动，最终状态为 `AUTOMATIC_BROWSING`。
+`python -B main.py live ../accounts.txt` 使用六段 `---` 账号记录、账号独立持久化档案访问 X 正常网页。X 入口始终先打开 `https://x.com/`，再通过页面内登录控件的鼠标移动与点击进入登录流程；首页、探索页等栏目同样只通过页面元素点击，不直接输入栏目 URL。系统/环境代理只有设置 `X_AUTO_USE_SYSTEM_PROXY=1` 时才自动使用，也可通过 `--proxy` 显式指定。流程只在页面表单中输入账号、密码和验证信息；遇到账号确认页时按页面文案选择用户名或邮箱。需要 TOTP 时在独立标签页打开 `2fa.fun`，提交第六字段并读取六位验证码。登录成功后保存 SQLite 会话状态，打开首页和探索页并滚动，最终状态为 `AUTOMATIC_BROWSING`。
 
 `python -B main.py live ../accounts.txt --all` 按文件顺序逐账号运行，不并发；每个账号使用独立档案和 SQLite 状态，账号之间默认间隔 30 秒，可用 `--inter-account-delay` 调整。若任一账号出现登录限流、可见安全挑战或仍处于登录冷却，程序写入六小时批次门禁并停止后续登录；剩余账号标为 `BATCH_DEFERRED`，重启后门禁未过期则全部返回 `BATCH_COOLDOWN`，不启动浏览器。单账号入口同样遵守已持久化的批次门禁。汇总仅输出账号哈希、状态、轨迹、脱敏诊断和计数，不输出原始账号或凭据。
 

@@ -102,6 +102,16 @@ class AccountFileError(ValueError):
 
 
 def load_delivery_accounts(path: Path) -> list[DeliveryAccount]:
+    records, issues = load_delivery_accounts_partial(path)
+    if issues or not records:
+        if not records and not issues:
+            issues.append({'line': 0, 'code': 'ACCOUNT_FILE_EMPTY'})
+        raise AccountFileError(issues)
+    return records
+
+
+def load_delivery_accounts_partial(path: Path) -> tuple[list[DeliveryAccount], list[dict]]:
+    """Load valid delivery rows while retaining redacted row-level issues."""
     records = []
     issues = []
     seen = set()
@@ -121,11 +131,9 @@ def load_delivery_accounts(path: Path) -> list[DeliveryAccount]:
         seen.add(key)
         records.append(DeliveryAccount(number, login, password, email,
                                        auth_token, login_token, factor))
-    if issues or not records:
-        if not records and not issues:
-            issues.append({'line': 0, 'code': 'ACCOUNT_FILE_EMPTY'})
-        raise AccountFileError(issues)
-    return records
+    if not records and not issues:
+        issues.append({'line': 0, 'code': 'ACCOUNT_FILE_EMPTY'})
+    return records, issues
 
 
 def audit_accounts(path: Path, *, structure_only: bool = False) -> dict:

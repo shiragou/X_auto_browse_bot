@@ -14,6 +14,7 @@ from browser_executor import SCENARIOS, open_fixture
 from page_tasks import run_tasks
 from persistence import state_db, transition
 from scheduler import phase
+from schedule_simulation import simulate_accounts_file
 from live_browser import run_live, run_live_all
 
 ROOT = Path(__file__).resolve().parent
@@ -67,6 +68,10 @@ def main(argv=None):
     live.add_argument('--proxy')
     live.add_argument('--browse-cycles', type=int, default=2)
     live.add_argument('--inter-account-delay', type=int, default=30)
+    simulation = commands.add_parser('simulate')
+    simulation.add_argument('account_file', type=Path)
+    simulation.add_argument('--start-date', default='2026-12-10')
+    simulation.add_argument('--days', type=int, default=15, choices=range(1, 366))
     args = parser.parse_args(argv)
     try:
         if args.command == 'audit':
@@ -79,12 +84,17 @@ def main(argv=None):
                 'COMPLETE': 0, 'PAUSED_REVIEW': 3, 'PENDING_RECONCILIATION': 4,
                 'LOGIN_FORM_INVALID': 5, 'LOGIN_REJECTED': 6, 'LOGIN_RETRYABLE': 7,
             }.get(report['status'], 1)
+        elif args.command == 'simulate':
+            start = __import__('datetime').date.fromisoformat(args.start_date)
+            report = simulate_accounts_file(args.account_file, start, args.days)
+            code = 0 if report['status'] == 'SIMULATION_COMPLETE' and not report['invalid_rows'] else 2
         else:
             if args.all:
                 report = run_live_all(args.account_file, args.work_dir,
                                       args.channel, args.proxy, args.browse_cycles,
                                       args.inter_account_delay)
                 code = (20 if report['failed'] else
+                        2 if report.get('account_invalid') else
                         10 if report['cooldown'] or report['batch_cooldown'] else
                         19 if report['not_due'] else 0)
             else:
@@ -104,8 +114,9 @@ def main(argv=None):
         report = {'status': 'ACCOUNT_FILE_INVALID', 'issues': error.issues}
         code = 2
     except (OSError, UnicodeError, sqlite3.Error) as error:
-        print(type(error).__name__, file=sys.stderr)
-        return 1
+        report = {'status': 'ACCOUNT_FILE_UNREADABLE',
+                  'error_code': type(error).__name__}
+        code = 2
     print(json.dumps(report, sort_keys=True))
     return code
 

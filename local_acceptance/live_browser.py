@@ -9,15 +9,20 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from DrissionPage.errors import BaseError as BrowserError
+from DrissionPage.common import Keys
 
-from accounts_config import AccountFileError, DeliveryAccount, load_delivery_accounts
+from accounts_config import (AccountFileError, DeliveryAccount,
+                             load_delivery_accounts,
+                             load_delivery_accounts_partial)
 from browser_runtime import close_browser, launch_browser
-from persistence import (clear_gate, gate_state, save_gate, save_session,
+from persistence import (browse_slot_completed, clear_gate, gate_state,
+                         mark_browse_slot, save_gate, save_session,
                          session_state, state_db, transition)
-from scheduler import account_day, phase, weekly_due
+from scheduler import account_day, phase, slot_for
 
 X_ROOT = 'https://x.com/'
 TWO_FACTOR_ROOT = 'https://2fa.fun/'
+CLIENT_TZ = timezone(timedelta(hours=8))
 LOGIN_ENTRY_SELECTORS = (
     'a[data-testid="loginButton"]',
     'button[data-testid="loginButton"]',
@@ -72,6 +77,14 @@ class LiveFlowError(RuntimeError):
 def page_path(url: str) -> str:
     parsed = urlsplit(url)
     return parsed.path or '/'
+
+
+def authenticated_target_url() -> str:
+    """Return the same-origin authenticated landing route used after 2FA."""
+    parsed = urlsplit(X_ROOT)
+    if not parsed.scheme or not parsed.netloc:
+        return X_ROOT.rstrip('/') + '/home'
+    return f'{parsed.scheme}://{parsed.netloc}/home'
 
 
 def extract_2fa_code(text: str) -> str:
@@ -180,6 +193,17 @@ def is_authenticated(page) -> bool:
         # protected home route is a stable intermediate success signal.
         if cookie_snapshot(page)['has_authenticated_cookie']:
             return True
+        if not visible_elements(page, 'input[name="username"], '
+                                'input[name="username_or_email"], '
+                                'input[name="password"]'):
+            if not access_denied_signal(page):
+                return True
+        if (not visible_elements(page, 'input[name="username"], '
+                                  'input[name="username_or_email"], '
+                                  'input[name="password"]')
+                and visible_elements(
+                    page, 'main, [role="main"], [data-testid="primaryColumn"]')):
+            return True
     if visible_elements(page, 'a[data-testid="AppTabBar_Home_Link"]'):
         return True
     if page_path(page.url) != '/home':
@@ -213,7 +237,7 @@ def wait_for_authenticated_page(page, timeout: int = 45_000) -> bool:
         if snapshot['has_authenticated_cookie'] and not refreshed:
             refreshed = True
             if snapshot['path'] != '/home':
-                page.get(X_ROOT, timeout=45)
+                page.get(authenticated_target_url(), timeout=45)
         time.sleep(.25)
     return is_authenticated(page)
 
@@ -449,7 +473,7 @@ def wait_for_two_factor_result(page, timeout: int = 45_000) -> None:
         if snapshot['has_authenticated_cookie'] and not refreshed:
             refreshed = True
             if snapshot['path'] != '/home':
-                page.get(X_ROOT, timeout=45)
+                page.get(authenticated_target_url(), timeout=45)
             continue
         signal = safety_signal(page)
         if signal:
@@ -681,7 +705,7 @@ def login(page, browser, account: DeliveryAccount, record,
     return result
 
 
-def browse(page, record, cycles: int) -> None:
+def browse(page, record, cycles: int, plan=None, account=None) -> None:
     home = wait_for_any(page, HOME_SELECTORS,
                         timeout=20_000)[1]
     page.actions.move_to(home, duration=.1).click()
@@ -698,6 +722,26 @@ def browse(page, record, cycles: int) -> None:
         for _ in range(cycles):
             page.actions.scroll(delta_y=500)
             time.sleep(.7)
+    if plan and plan.searches:
+        for index in range(plan.searches):
+            fields = visible_elements(page, 'input[data-testid="SearchBox_Search_Input"], '
+                                      'input[placeholder*="Search"], input[aria-label*="Search"]')
+            if not fields:
+                raise RuntimeError('SEARCH_CONTROL_NOT_FOUND')
+            query = account.login.lstrip('@') if account else 'x'
+            fields[0].input(query, clear=True)
+            fields[0].input(Keys.ENTER)
+            record('SEARCH_COLLECT')
+    if plan and plan.follow:
+        following = visible_elements(page, 'button[data-testid*="unfollow"], '
+                                      'button[aria-label*="Following"]')
+        if not following:
+            controls = visible_elements(page, 'button[data-testid*="follow"], '
+                                         'button[aria-label*="Follow"]')
+            if not controls:
+                raise RuntimeError('FOLLOW_CONTROL_NOT_FOUND')
+            controls[0].click()
+            record('FOLLOW')
     record('AUTOMATIC_BROWSING')
 
 
@@ -725,16 +769,24 @@ def cooldown_deadline(record: dict) -> datetime | None:
     return max(deadlines) if deadlines else None
 
 
-def scheduled_plan(previous: dict | None, today: date | None = None):
-    today = today or datetime.now(timezone.utc).date()
+def scheduled_plan(previous: dict | None, account_id: str | None = None,
+                   today: date | None = None, now: datetime | None = None):
+    now = now or datetime.now(CLIENT_TZ)
+    today = today or now.date()
     first_success = previous.get('first_success') if previous else None
     last_browse = previous.get('last_browse') if previous else None
     first_stamp = parse_timestamp(first_success)
     last_stamp = parse_timestamp(last_browse)
-    first_date = first_stamp.date() if first_stamp else today
-    last_date = last_stamp.date() if last_stamp else None
+    if first_stamp and first_stamp.tzinfo is None:
+        first_stamp = first_stamp.replace(tzinfo=timezone.utc)
+    if last_stamp and last_stamp.tzinfo is None:
+        last_stamp = last_stamp.replace(tzinfo=timezone.utc)
+    first_date = first_stamp.astimezone(CLIENT_TZ).date() if first_stamp else today
+    last_date = last_stamp.astimezone(CLIENT_TZ).date() if last_stamp else None
     day = account_day(first_date, today)
-    return day, phase(day), weekly_due(last_date, today)
+    plan = phase(day, account_id=account_id)
+    slot = slot_for(day, now.hour)
+    return day, plan, slot
 
 
 def run_live(account_file: Path, work: Path, account_index: int = 0,
@@ -765,9 +817,10 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
                 return {'status': 'LOGIN_COOLDOWN', 'account_id': account.account_id,
                         'trace': ['LOGIN_COOLDOWN'], 'retry_at': retry_at.isoformat()}
 
-        day, plan, due = scheduled_plan(previous)
-        if (previous and previous['state'] == 'AUTOMATIC_BROWSING'
-                and previous['last_browse'] and not due):
+        day, plan, slot = scheduled_plan(previous, account.account_id)
+        today = datetime.now(CLIENT_TZ).date().isoformat()
+        due = not browse_slot_completed(db, account.account_id, today, slot)
+        if not due:
             return {'status': 'BROWSE_NOT_DUE', 'account_id': account.account_id,
                     'trace': ['BROWSE_NOT_DUE'], 'plan': plan_payload(day, plan)}
 
@@ -787,8 +840,9 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
             page = browser.latest_tab
             record('BROWSER_START')
             login(page, browser, account, record, diagnostics)
-            browse(page, record, max(1, browse_cycles))
+            browse(page, record, max(1, browse_cycles), plan, account)
             drain_login_network_diagnostics(page, diagnostics)
+            mark_browse_slot(db, account.account_id, today, slot)
             save_session(db, account.account_id, 'AUTOMATIC_BROWSING', str(profile),
                          browse_success=True)
             return {'status': 'AUTOMATIC_BROWSING',
@@ -799,6 +853,12 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
         except LiveFlowError as error:
             if page:
                 drain_login_network_diagnostics(page, diagnostics)
+                diagnostics['final_page'] = {
+                    'path': page_path(page.url),
+                    'title': (page.title or '')[:120],
+                    'cookies': cookie_snapshot(page),
+                    'authenticated_signal': is_authenticated(page),
+                }
                 if error.code == 'LOGIN_THROTTLED':
                     diagnostics['limit_observation'] = throttle_observation(
                         page, diagnostics)
@@ -828,9 +888,19 @@ def run_live(account_file: Path, work: Path, account_index: int = 0,
 def run_live_all(account_file: Path, work: Path, channel: str = 'chrome',
                  proxy: str | None = None, browse_cycles: int = 2,
                  inter_account_delay: int = 30) -> dict:
-    accounts = load_delivery_accounts(account_file)
+    accounts, account_issues = load_delivery_accounts_partial(account_file)
+    if not accounts and account_issues:
+        return multi_account_result([
+            {'status': 'ACCOUNT_INVALID', 'line': issue.get('line'),
+             'error_code': issue.get('code'), 'trace': ['ACCOUNT_INVALID']}
+            for issue in account_issues
+        ])
     work.mkdir(parents=True, exist_ok=True)
-    results = []
+    results = [
+        {'status': 'ACCOUNT_INVALID', 'line': issue.get('line'),
+         'error_code': issue.get('code'), 'trace': ['ACCOUNT_INVALID']}
+        for issue in account_issues
+    ]
     database = work / 'live-state.sqlite'
     with state_db(database) as db:
         gate = gate_state(db, BATCH_GATE_KEY)
@@ -880,10 +950,11 @@ def multi_account_result(results: list[dict]) -> dict:
     not_due = sum(result['status'] == 'BROWSE_NOT_DUE' for result in results)
     deferred = sum(result['status'] == 'BATCH_DEFERRED' for result in results)
     batch_cooldown = sum(result['status'] == 'BATCH_COOLDOWN' for result in results)
+    invalid = sum(result['status'] == 'ACCOUNT_INVALID' for result in results)
     return {'status': 'MULTI_ACCOUNT_COMPLETE', 'total': len(results),
             'automatic_browsing': automatic, 'cooldown': cooldown,
             'not_due': not_due, 'deferred': deferred,
-            'batch_cooldown': batch_cooldown,
+            'batch_cooldown': batch_cooldown, 'account_invalid': invalid,
             'failed': len(results) - automatic - cooldown - not_due
-                      - deferred - batch_cooldown,
+                      - deferred - batch_cooldown - invalid,
             'results': results}

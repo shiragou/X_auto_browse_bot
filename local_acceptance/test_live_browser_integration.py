@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from accounts_config import load_delivery_accounts
 from browser_runtime import close_browser, launch_browser
-from live_browser import LiveFlowError, browse, login, run_live
+from live_browser import (LiveFlowError, browse, cookie_snapshot, login,
+                          run_live)
 from persistence import session_state, state_db
 
 warnings.filterwarnings('ignore', category=ResourceWarning, module='subprocess')
@@ -72,6 +73,20 @@ let attempts=0;
 document.getElementById('continue').onclick=()=>{app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();attempts++;if(attempts===1){app.innerHTML='<form>Invalid verification code<input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}}else app.innerHTML='<a data-testid="AppTabBar_Home_Link" href="#home">Home</a>'}};
 </script></body></html>'''
 
+CALLBACK_HTML = '''<!doctype html><html><body><main id="app"><form>
+<input name="username_or_email"><input name="password" type="password">
+<div id="continue"><p>Continue</p></div></form></main><script>
+document.cookie='gt=fixture-guest;path=/';
+document.getElementById('continue').onclick=()=>{app.innerHTML='<form><input name="totp_code" autocomplete="one-time-code"><button type="submit">Continue</button></form>';app.querySelector('form').onsubmit=e=>{e.preventDefault();document.cookie='auth_token=fixture-auth;path=/';location.href='/callback?next=%2Fhome'}};
+</script></body></html>'''
+
+AUTH_HOME_HTML = '''<!doctype html><html><body><main id="app">
+<a data-testid="AppTabBar_Home_Link" href="/home">Home</a>
+<a data-testid="AppTabBar_Explore_Link" href="/explore">Explore</a>
+<input data-testid="SearchBox_Search_Input" placeholder="Search">
+<button data-testid="UserCell-follow">Follow</button>
+<div style="height:3000px">Timeline</div></main></body></html>'''
+
 
 class LiveFixtureHandler(BaseHTTPRequestHandler):
     requests = []
@@ -90,6 +105,15 @@ class LiveFixtureHandler(BaseHTTPRequestHandler):
             body = JETFUEL_STAGED_HTML
         elif parsed.path.startswith('/jetfuel-rerender'):
             body = JETFUEL_RERENDER_HTML
+        elif parsed.path == '/callback-login':
+            body = CALLBACK_HTML
+        elif parsed.path.startswith('/callback'):
+            self.send_response(302)
+            self.send_header('Location', '/home')
+            self.end_headers()
+            return
+        elif parsed.path in ('/home', '/explore'):
+            body = AUTH_HOME_HTML
         elif parsed.path.startswith('/jetfuel'):
             body = JETFUEL_HTML
         else:
@@ -163,11 +187,37 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
         ])
         self.assertEqual(LiveFixtureHandler.requests[0], '/')
 
+    def test_2fa_callback_preserves_session_redirects_home_and_runs_actions(self):
+        LiveFixtureHandler.requests.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, account = self.account(root)
+            trace = []
+            browser = launch_browser(root / 'profile', headless=True)
+            try:
+                with patch('live_browser.X_ROOT', self.url('?target=callback-login')), \
+                     patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')):
+                    self.assertEqual(login(browser.latest_tab, browser, account,
+                                           trace.append), 'READY')
+                    self.assertEqual(cookie_snapshot(browser.latest_tab)['path'], '/home')
+                    self.assertTrue(cookie_snapshot(browser.latest_tab)['has_authenticated_cookie'])
+                    browse(browser.latest_tab, trace.append, 1,
+                           plan=type('Plan', (), {'searches': 1, 'follow': True})(),
+                           account=account)
+            finally:
+                close_browser(browser)
+        self.assertIn('/callback', LiveFixtureHandler.requests)
+        self.assertIn('/home', LiveFixtureHandler.requests)
+        self.assertIn('SEARCH_COLLECT', trace)
+        self.assertIn('FOLLOW', trace)
+        self.assertEqual(trace[-1], 'AUTOMATIC_BROWSING')
+
     def test_run_live_persists_login_and_starts_browsing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             account_file, account = self.account(root)
             work = root / 'work'
+            LiveFixtureHandler.requests.clear()
             with patch('live_browser.X_ROOT', self.url('?target=legacy')), \
                  patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
                  patch('live_browser.configured_proxy', return_value=None):
@@ -181,6 +231,25 @@ class LiveBrowserIntegrationTests(unittest.TestCase):
         self.assertEqual(state['state'], 'AUTOMATIC_BROWSING')
         self.assertIsNotNone(state['first_success'])
         self.assertIsNotNone(state['last_login'])
+        self.assertIsNotNone(state['last_browse'])
+
+    def test_run_live_persists_callback_session_and_home_redirect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            account_file, account = self.account(root)
+            work = root / 'work'
+            LiveFixtureHandler.requests.clear()
+            with patch('live_browser.X_ROOT', self.url('?target=callback-login')), \
+                 patch('live_browser.TWO_FACTOR_ROOT', self.url('2fa')), \
+                 patch('live_browser.configured_proxy', return_value=None):
+                result = run_live(account_file, work, browse_cycles=1, headless=True)
+            with state_db(work / 'live-state.sqlite') as db:
+                state = session_state(db, account.account_id)
+        self.assertEqual(result['status'], 'AUTOMATIC_BROWSING')
+        self.assertEqual(state['state'], 'AUTOMATIC_BROWSING')
+        self.assertIn('/callback', LiveFixtureHandler.requests)
+        self.assertIn('/home', LiveFixtureHandler.requests)
+        self.assertIsNotNone(state['first_success'])
         self.assertIsNotNone(state['last_browse'])
 
     def test_login_accepts_direct_password_after_identifier(self):

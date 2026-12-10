@@ -1,4 +1,5 @@
 """Local scheduling decisions. Calendar day 1 is the first successful login."""
+import hashlib
 from dataclasses import dataclass
 from datetime import date
 
@@ -12,7 +13,7 @@ class Plan:
     follow: bool = False
 
 
-def phase(day: int, search_branch: bool = True) -> Plan:
+def phase(day: int, search_branch: bool = True, account_id: str | None = None) -> Plan:
     if day < 1:
         raise ValueError('INVALID_DAY')
     if day <= 3:
@@ -21,7 +22,11 @@ def phase(day: int, search_branch: bool = True) -> Plan:
         return Plan('evening', (10, 15), follow=True)
     if day <= 14:
         return Plan('morning_or_afternoon', (5, 10), searches=int(search_branch))
-    return Plan('daily', (15, 30), searches=3, follow=True)
+    if account_id is None:
+        return Plan('daily', (10, 15), searches=3, follow=True)
+    seed = hashlib.sha256(f'{account_id}:{day}'.encode()).digest()
+    return Plan('daily', (10, 15), searches=1 + seed[0] % 3,
+                follow=bool(seed[1] % 2))
 
 
 def account_day(first_success: date, today: date) -> int:
@@ -29,4 +34,13 @@ def account_day(first_success: date, today: date) -> int:
 
 
 def weekly_due(last_success: date | None, today: date) -> bool:
+    """Backward-compatible weekly helper used by older callers."""
     return last_success is None or last_success.isocalendar()[:2] != today.isocalendar()[:2]
+
+
+def slot_for(day: int, hour: int) -> str:
+    if day <= 7:
+        return 'evening'
+    if day <= 14:
+        return 'morning' if hour < 12 else 'afternoon'
+    return 'daily'

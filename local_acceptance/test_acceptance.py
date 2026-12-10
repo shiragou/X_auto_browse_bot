@@ -6,7 +6,8 @@ from pathlib import Path
 from accounts_config import audit_accounts
 from main import ROOT, run_demo
 from persistence import action_state, state_db
-from scheduler import account_day, phase, weekly_due
+from scheduler import account_day, phase, slot_for, weekly_due
+from schedule_simulation import simulate_accounts_file
 
 
 class ScheduleTests(unittest.TestCase):
@@ -18,7 +19,11 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual((phase(day).searches, phase(day).follow), (searches, follow))
         self.assertEqual(phase(8, search_branch=False).searches, 0)
         self.assertEqual(phase(3).minutes, (10, 15))
-        self.assertEqual(phase(15).minutes, (15, 30))
+        self.assertEqual(phase(15).minutes, (10, 15))
+        self.assertEqual(slot_for(8, 9), 'morning')
+        self.assertEqual(slot_for(8, 13), 'afternoon')
+        self.assertEqual(phase(15, account_id='acct').searches in (1, 2, 3), True)
+        self.assertIn(phase(15, account_id='acct').follow, (True, False))
         self.assertEqual(account_day(date(2026, 12, 1), date(2026, 12, 4)), 4)
         self.assertFalse(weekly_due(date(2026, 12, 7), date(2026, 12, 8)))
         self.assertTrue(weekly_due(date(2026, 12, 6), date(2026, 12, 7)))
@@ -27,6 +32,18 @@ class ScheduleTests(unittest.TestCase):
 
 
 class AccountsTests(unittest.TestCase):
+    def test_accounts_file_simulates_all_fifteen_days(self):
+        report = simulate_accounts_file(ROOT.parent / 'accounts.txt', date(2026, 12, 10))
+        self.assertEqual(report['status'], 'SIMULATION_COMPLETE')
+        self.assertEqual(report['accounts'], 4)
+        self.assertEqual(report['invalid_rows'], [])
+        for result in report['results']:
+            self.assertEqual(result['session_count'], 22)
+            self.assertEqual([s['day'] for s in result['sessions'][:3]], [1, 2, 3])
+            self.assertEqual([s['slot'] for s in result['sessions'][7:9]],
+                             ['morning', 'afternoon'])
+            self.assertEqual(result['sessions'][-1]['day'], 15)
+
     def test_reports_only_line_and_code(self):
         valid = 'Example:<X_PASSWORD_REF>:example@example.invalid:-/-/-/-/-/-'
         duplicate = valid.replace('Example:', '@example:')
